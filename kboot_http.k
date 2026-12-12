@@ -282,10 +282,11 @@ fn resp_error(resp: Response&, err: kboot_ddd::DomainError) {
 }
 
 fn resp_apply_cors(resp: Response&, origin: const u8[:], allow_origins: const u8[:]) {
+    if origin.len == 0 { return; }
     var allowed: u8[>..] = [];
     if allow_origins == "*" {
-        allowed.append(if origin.len > 0 { origin } else { "*" });
-    } else if origin.len > 0 {
+        allowed.append(origin);
+    } else {
         var pos: i64 = 0;
         var matched = false;
         while pos <= allow_origins.len {
@@ -299,8 +300,6 @@ fn resp_apply_cors(resp: Response&, origin: const u8[:], allow_origins: const u8
             pos = end + 1;
         }
         if matched { allowed.append(origin); } else { return; }
-    } else {
-        allowed.append("*");
     }
     resp_set_header(resp, "Access-Control-Allow-Origin", allowed[..]);
     resp_set_header(resp, "Access-Control-Allow-Credentials", "true");
@@ -311,19 +310,33 @@ fn resp_apply_cors(resp: Response&, origin: const u8[:], allow_origins: const u8
 }
 
 // ---------------------------------------------------------------------------
-// Parameterized Route Matching (:id, {id}, *rest / {path...})
+// Parameterized Route Matching (:id, {id}, *rest / {path...}) — Zero-Alloc Fast Path
 // ---------------------------------------------------------------------------
 
+fn clip_maybe_decode(seg: const u8[:]) -> u8[..255] {
+    if find(seg, "%") < 0 {
+        return kboot_ddd::clip(seg, 255);
+    }
+    var decoded: u8[>..] = [];
+    url_decode(seg, decoded, false);
+    return kboot_ddd::clip(decoded[..], 255);
+}
+
 fn match_route(method: const u8[:], pattern: const u8[:], req: Request&) -> bool {
-    if method != "*" && !eq_fold(method, req.method[..]) { return false; }
+    if method != "*" && req.method[..] != method && !eq_fold(method, req.method[..]) { return false; }
     let actual = req.path[..];
     if pattern == actual {
         req.params.clear();
         return true;
     }
-    if !starts_with(pattern, "/") || !starts_with(actual, "/") { return false; }
+    if pattern.len == 0 || actual.len == 0 || pattern[0] != '/' || actual[0] != '/' { return false; }
 
-    var tmp_params: ParamKV[>..<] = [];
+    // Store only matched slice offsets on stack (256 bytes total, zero ParamKV copies on mismatch!)
+    var p_n0: i64[8] = [0; 8];
+    var p_n1: i64[8] = [0; 8];
+    var p_v0: i64[8] = [0; 8];
+    var p_v1: i64[8] = [0; 8];
+    var pcount: i64 = 0;
     var pi: i64 = 1;
     var ai: i64 = 1;
     loop {
@@ -332,22 +345,27 @@ fn match_route(method: const u8[:], pattern: const u8[:], req: Request&) -> bool
         let p_seg = pattern[pi..p_end];
 
         // Trailing wildcard segment: `*name` or `{name...}`
-        if starts_with(p_seg, "*") && p_slash < 0 {
-            let pname = if p_seg.len > 1 { p_seg[1..] } else { "wildcard" };
-            var decoded: u8[>..] = [];
-            url_decode(actual[ai..], decoded, false);
-            tmp_params.push(ParamKV { name: kboot_ddd::clip(pname, 63), value: kboot_ddd::clip(decoded[..], 255) });
+        if p_seg.len > 0 && p_seg[0] == '*' && p_slash < 0 {
             req.params.clear();
-            for k in tmp_params.len { req.params.push(tmp_params[k]); }
+            for k in pcount {
+                req.params.push(ParamKV {
+                    name: kboot_ddd::clip(pattern[p_n0[k]..p_n1[k]], 63),
+                    value: clip_maybe_decode(actual[p_v0[k]..p_v1[k]]),
+                });
+            }
+            let pname = if p_seg.len > 1 { p_seg[1..] } else { "wildcard" };
+            req.params.push(ParamKV { name: kboot_ddd::clip(pname, 63), value: clip_maybe_decode(actual[ai..]) });
             return true;
         }
-        if starts_with(p_seg, "{") && ends_with(p_seg, "...}") && p_slash < 0 {
-            let pname = p_seg[1..p_seg.len - 4];
-            var decoded: u8[>..] = [];
-            url_decode(actual[ai..], decoded, false);
-            tmp_params.push(ParamKV { name: kboot_ddd::clip(pname, 63), value: kboot_ddd::clip(decoded[..], 255) });
+        if p_seg.len > 5 && p_seg[0] == '{' && ends_with(p_seg, "...}") && p_slash < 0 {
             req.params.clear();
-            for k in tmp_params.len { req.params.push(tmp_params[k]); }
+            for k in pcount {
+                req.params.push(ParamKV {
+                    name: kboot_ddd::clip(pattern[p_n0[k]..p_n1[k]], 63),
+                    value: clip_maybe_decode(actual[p_v0[k]..p_v1[k]]),
+                });
+            }
+            req.params.push(ParamKV { name: kboot_ddd::clip(p_seg[1..p_seg.len - 4], 63), value: clip_maybe_decode(actual[ai..]) });
             return true;
         }
 
@@ -359,16 +377,20 @@ fn match_route(method: const u8[:], pattern: const u8[:], req: Request&) -> bool
         let a_more = a_slash >= 0;
         if p_more != a_more { return false; }
 
-        if starts_with(p_seg, ":") && p_seg.len > 1 {
+        if p_seg.len > 1 && p_seg[0] == ':' {
             if a_seg.len == 0 { return false; }
-            var decoded: u8[>..] = [];
-            url_decode(a_seg, decoded, false);
-            tmp_params.push(ParamKV { name: kboot_ddd::clip(p_seg[1..], 63), value: kboot_ddd::clip(decoded[..], 255) });
-        } else if starts_with(p_seg, "{") && ends_with(p_seg, "}") && p_seg.len > 2 {
+            if pcount < 8 {
+                p_n0[pcount] = pi + 1; p_n1[pcount] = p_end;
+                p_v0[pcount] = ai; p_v1[pcount] = a_end;
+                pcount += 1;
+            }
+        } else if p_seg.len > 2 && p_seg[0] == '{' && p_seg[p_seg.len - 1] == '}' {
             if a_seg.len == 0 { return false; }
-            var decoded: u8[>..] = [];
-            url_decode(a_seg, decoded, false);
-            tmp_params.push(ParamKV { name: kboot_ddd::clip(p_seg[1..p_seg.len - 1], 63), value: kboot_ddd::clip(decoded[..], 255) });
+            if pcount < 8 {
+                p_n0[pcount] = pi + 1; p_n1[pcount] = p_end - 1;
+                p_v0[pcount] = ai; p_v1[pcount] = a_end;
+                pcount += 1;
+            }
         } else if p_seg != a_seg {
             return false;
         }
@@ -379,7 +401,12 @@ fn match_route(method: const u8[:], pattern: const u8[:], req: Request&) -> bool
     }
 
     req.params.clear();
-    for k in tmp_params.len { req.params.push(tmp_params[k]); }
+    for k in pcount {
+        req.params.push(ParamKV {
+            name: kboot_ddd::clip(pattern[p_n0[k]..p_n1[k]], 63),
+            value: clip_maybe_decode(actual[p_v0[k]..p_v1[k]]),
+        });
+    }
     return true;
 }
 
@@ -410,7 +437,7 @@ fn status_reason(status: i32) -> const u8[:] {
     return "OK";
 }
 
-fn decode_chunked(raw: const u8[:], out: u8[>..]&) -> bool {
+fn decode_chunked_consumed(raw: const u8[:], out: u8[>..]&, consumed_out: i64&) -> bool {
     var pos: i64 = 0;
     while pos < raw.len {
         let crlf = find(raw[pos..], "\r\n");
@@ -421,7 +448,11 @@ fn decode_chunked(raw: const u8[:], out: u8[>..]&) -> bool {
         let sz, ok = parse_int(trim(size_line), 16);
         if !ok || sz < 0 { return false; }
         pos = pos + crlf + 2;
-        if sz == 0 { return true; }
+        if sz == 0 {
+            if pos + 2 <= raw.len && raw[pos] == '\r' && raw[pos + 1] == '\n' { pos += 2; }
+            consumed_out = pos;
+            return true;
+        }
         if pos + sz > raw.len { return false; }
         out.append(raw[pos..pos + sz]);
         pos += sz;
@@ -430,21 +461,44 @@ fn decode_chunked(raw: const u8[:], out: u8[>..]&) -> bool {
     return false;
 }
 
-// Parse an HTTP/1.1 request from socket `sock` into `req`. Returns 1=ok, 0=EOF/empty, -1=bad, -2=too large.
-fn read_request(sock: i64, max_body: i64, req: Request&) -> i32 {
+fn decode_chunked(raw: const u8[:], out: u8[>..]&) -> bool {
+    var consumed: i64 = 0;
+    return decode_chunked_consumed(raw, out, consumed);
+}
+
+// Shift unconsumed trailing bytes to the front of `buf` for HTTP/1.1 keep-alive pipelining.
+fn buf_consume_prefix(buf: u8[>..]&, n: i64) {
+    if n <= 0 { return; }
+    if n >= buf.len {
+        buf.clear();
+        return;
+    }
+    let rem = buf.len - n;
+    for i in rem {
+        buf[i] = buf[n + i];
+    }
+    buf.resize(rem);
+}
+
+// Parse an HTTP/1.1 request using a persistent connection buffer `raw` (O(N) header scan,
+// zero-alloc unescaped path fast path, fast trace ID). Returns 1=ok, 0=EOF/empty, -1=bad, -2=too large.
+fn read_request_buffered(sock: i64, max_body: i64, raw: u8[>..]&, req: Request&) -> i32 {
     req_reset(req);
     req.sock = sock;
-    var raw: u8[>..] = [];
     var hdr_end: i64 = -1;
     let max_hdr: i64 = 32768;
+    var scan_from: i64 = 0;
 
     loop {
-        let idx = find(raw, "\r\n\r\n");
-        if idx >= 0 { hdr_end = idx; break; }
+        if raw.len >= 4 {
+            let rel = find(raw[scan_from..], "\r\n\r\n");
+            if rel >= 0 { hdr_end = scan_from + rel; break; }
+            scan_from = if raw.len > 3 { raw.len - 3 } else { 0 };
+        }
         if raw.len >= max_hdr { return -2; }
         let n = net::read(sock, raw, 8192);
         if n == 0 { return if raw.len == 0 { 0 } else { -1 }; }
-        if n < 0 { return -1; }
+        if n < 0 { return if raw.len == 0 && n == -2 { 0 } else { -1 }; }
     }
 
     // Request line: METHOD TARGET HTTP/1.1
@@ -462,17 +516,15 @@ fn read_request(sock: i64, max_body: i64, req: Request&) -> i32 {
     req.http_version = kboot_ddd::clip(trim(rest1[sp2 + 1..]), 15);
 
     let qm = find(target, "?");
-    if qm >= 0 {
-        var clean_p: u8[>..] = [];
-        url_decode(target[..qm], clean_p, false);
-        req.path = kboot_ddd::clip(clean_p[..], 511);
-        req.query = kboot_ddd::clip(target[qm + 1..], 511);
+    let raw_path = if qm >= 0 { target[..qm] } else { target };
+    if find(raw_path, "%") < 0 {
+        req.path = kboot_ddd::clip(raw_path, 511);
     } else {
         var clean_p: u8[>..] = [];
-        url_decode(target, clean_p, false);
+        url_decode(raw_path, clean_p, false);
         req.path = kboot_ddd::clip(clean_p[..], 511);
-        req.query = "";
     }
+    req.query = if qm >= 0 { kboot_ddd::clip(target[qm + 1..], 511) } else { "" };
 
     // Headers
     var hpos = if first_crlf < 0 { hdr_end } else { first_crlf + 2 };
@@ -490,13 +542,12 @@ fn read_request(sock: i64, max_body: i64, req: Request&) -> i32 {
         hpos = end + 2;
     }
 
-    // Assign trace id (propagate incoming X-Trace-Id or generate one)
+    // Assign trace id (propagate incoming X-Trace-Id or generate zero-alloc trace ID)
     let incoming_trace = req_header(req, "X-Trace-Id");
     if incoming_trace.len > 0 {
         req.trace_id = kboot_ddd::clip(incoming_trace, 63);
     } else {
-        let tid = kboot_ddd::entity_id_new("trc");
-        req.trace_id = tid.raw;
+        req.trace_id = kboot_ddd::fast_trace_id_trc();
     }
 
     // Extract client IP if forwarded
@@ -512,12 +563,14 @@ fn read_request(sock: i64, max_body: i64, req: Request&) -> i32 {
     let te = req_header(req, "Transfer-Encoding");
     let cl_s = req_header(req, "Content-Length");
 
-    if find_fold(te, "chunked") >= 0 {
+    if te.len > 0 && find_fold(te, "chunked") >= 0 {
         loop {
             var decoded: u8[>..] = [];
-            if decode_chunked(raw[body_start..], decoded) {
+            var chunk_consumed: i64 = 0;
+            if decode_chunked_consumed(raw[body_start..], decoded, chunk_consumed) {
                 if decoded.len > max_body { return -2; }
                 req.body.append(decoded[..]);
+                buf_consume_prefix(raw, body_start + chunk_consumed);
                 return 1;
             }
             if raw.len - body_start > max_body + 65536 { return -2; }
@@ -537,34 +590,57 @@ fn read_request(sock: i64, max_body: i64, req: Request&) -> i32 {
         if cl > 0 {
             req.body.append(raw[body_start..target_len]);
         }
+        buf_consume_prefix(raw, target_len);
+    } else {
+        buf_consume_prefix(raw, body_start);
     }
     return 1;
 }
 
-fn write_response(sock: i64, resp: const Response&) -> bool {
+fn read_request(sock: i64, max_body: i64, req: Request&) -> i32 {
+    var raw: u8[>..] = [];
+    return read_request_buffered(sock, max_body, raw, req);
+}
+
+// Single-syscall coalesced response serializer supporting HTTP/1.1 Keep-Alive.
+fn write_response_ex(sock: i64, resp: const Response&, keep_alive: bool, wire: u8[>..]&) -> bool {
     if resp.streamed { return true; }
-    var head: u8[>..] = [];
-    format(head, "HTTP/1.1 ", resp.status, " ", status_reason(resp.status), "\r\n");
+    wire.clear();
+    format(wire, "HTTP/1.1 ", resp.status, " ", status_reason(resp.status), "\r\n");
     if resp.content_type.len > 0 && resp.status != 204 && resp.status != 304 {
-        format(head, "Content-Type: ", resp.content_type[..], "\r\n");
+        format(wire, "Content-Type: ", resp.content_type[..], "\r\n");
     }
-    format(head, "Content-Length: ", resp.body.len, "\r\n");
-    head.append("Connection: close\r\n");
+    format(wire, "Content-Length: ", resp.body.len, "\r\n");
+    if keep_alive {
+        wire.append("Connection: keep-alive\r\n");
+    } else {
+        wire.append("Connection: close\r\n");
+    }
     var has_cache_ctrl = false;
     for i in resp.headers.len {
         let h = resp.headers[i];
         if eq_fold(h.name[..], "Cache-Control") { has_cache_ctrl = true; }
-        format(head, h.name[..], ": ", h.value[..], "\r\n");
+        format(wire, h.name[..], ": ", h.value[..], "\r\n");
     }
     if !has_cache_ctrl {
-        head.append("Cache-Control: private, no-transform, max-age=0\r\n");
+        wire.append("Cache-Control: private, no-transform, max-age=0\r\n");
     }
-    head.append("\r\n");
-    if !net::write_all(sock, head[..]) { return false; }
+    wire.append("\r\n");
+    if resp.body.len > 0 && resp.body.len <= 65536 {
+        // Coalesce headers + body into ONE write syscall (eliminates delayed-ACK stalls)
+        wire.append(resp.body[..]);
+        return net::write_all(sock, wire[..]);
+    }
+    if !net::write_all(sock, wire[..]) { return false; }
     if resp.body.len > 0 {
         if !net::write_all(sock, resp.body[..]) { return false; }
     }
     return true;
+}
+
+fn write_response(sock: i64, resp: const Response&) -> bool {
+    var wire: u8[>..] = [];
+    return write_response_ex(sock, resp, false, wire);
 }
 
 // ---------------------------------------------------------------------------
@@ -681,7 +757,72 @@ fn client_request(host: const u8[:], port: i32, method: const u8[:], target: con
 }
 
 // ---------------------------------------------------------------------------
-// Server Configuration & Generic Serving Loop
+// Fixed-Window Rate Limiter (Middleware Helper, O(1) Hash-Indexed)
+// ---------------------------------------------------------------------------
+
+struct RateBucket {
+    key: u8[..127] = "",
+    window_start_ms: i64 = 0,
+    count: i64 = 0,
+}
+
+root struct RateLimiter {
+    buckets: RateBucket[>..<] = [],
+    index: i64[>..<] = [],
+}
+
+fn rl_reindex(rl: RateLimiter&, new_cap: i64) {
+    rl.index.clear();
+    rl.index.resize(new_cap, 0);
+    let mask = new_cap - 1;
+    for i in rl.buckets.len {
+        var slot = (hash(rl.buckets[i].key[..]) & (mask as u64)) as i64;
+        while rl.index[slot] != 0 { slot = (slot + 1) & mask; }
+        rl.index[slot] = i + 1;
+    }
+}
+
+fn rate_limit_allow(rl: RateLimiter&, key: const u8[:], max_requests: i64,
+                    window_ms: i64, now_ms: i64) -> i64, bool {
+    let k = kboot_ddd::clip(key, 127);
+    var idx: i64 = -1;
+    if rl.index.len > 0 {
+        let mask = rl.index.len - 1;
+        var slot = (hash(k) & (mask as u64)) as i64;
+        loop {
+            let v = rl.index[slot];
+            if v == 0 { break; }
+            if rl.buckets[v - 1].key[..] == k { idx = v - 1; break; }
+            slot = (slot + 1) & mask;
+        }
+    }
+    if idx < 0 {
+        idx = rl.buckets.len;
+        rl.buckets.push(RateBucket { key: k, window_start_ms: now_ms, count: 0 });
+        if rl.index.len == 0 {
+            rl_reindex(rl, 32);
+        } else if (rl.buckets.len * 3) >= (rl.index.len * 2) {
+            rl_reindex(rl, rl.index.len * 2);
+        } else {
+            let mask = rl.index.len - 1;
+            var slot = (hash(k) & (mask as u64)) as i64;
+            while rl.index[slot] != 0 { slot = (slot + 1) & mask; }
+            rl.index[slot] = idx + 1;
+        }
+    }
+    if now_ms - rl.buckets[idx].window_start_ms >= window_ms {
+        rl.buckets[idx].window_start_ms = now_ms;
+        rl.buckets[idx].count = 0;
+    }
+    if rl.buckets[idx].count >= max_requests {
+        return 0, false;
+    }
+    rl.buckets[idx].count += 1;
+    return max_requests - rl.buckets[idx].count, true;
+}
+
+// ---------------------------------------------------------------------------
+// Server Configuration & Generic Serving Loops (Keep-Alive + Single-Request)
 // ---------------------------------------------------------------------------
 
 struct ServerConfig {
@@ -691,22 +832,96 @@ struct ServerConfig {
     read_timeout_ms: i32 = 15000,
     write_timeout_ms: i32 = 30000,
     cors_origins: u8[..255] = "*",
+    keepalive_enabled: bool = true,
+    keepalive_max_requests: i32 = 1000,
+    keepalive_timeout_ms: i32 = 5000,
+}
+
+fn should_keep_alive(req: const Request&, cfg: const ServerConfig&, served: i32) -> bool {
+    if !cfg.keepalive_enabled || served >= cfg.keepalive_max_requests { return false; }
+    let conn = req_header(req, "Connection");
+    if find_fold(conn, "close") >= 0 { return false; }
+    if req.http_version[..] == "HTTP/1.1" { return true; }
+    return find_fold(conn, "keep-alive") >= 0;
+}
+
+// Handle a single HTTP/1.1 request on an already-readable socket using caller-owned reusable buffers.
+// Returns: 1 = served & keep-alive stays open, 0 = close connection (EOF, error, or Connection: close).
+fn serve_step<Handler>(peer: i64, cfg: const ServerConfig&, read_buf: u8[>..]&, wire_buf: u8[>..]&,
+                       req: Request&, resp: Response&, served: i32&) -> i32 {
+    let rc = read_request_buffered(peer, cfg.max_body_bytes, read_buf, req);
+    if rc == 0 { return 0; }
+    resp_reset(resp);
+    if rc == -2 {
+        resp_json(resp, 413, "{\"error\":\"payload_too_large\",\"message\":\"Request body exceeds limit\"}");
+        let _ = write_response_ex(peer, resp, false, wire_buf);
+        return 0;
+    }
+    if rc < 0 {
+        resp_json(resp, 400, "{\"error\":\"bad_request\",\"message\":\"Malformed HTTP request\"}");
+        let _ = write_response_ex(peer, resp, false, wire_buf);
+        return 0;
+    }
+
+    served += 1;
+    let keep_alive = should_keep_alive(req, cfg, served);
+    let origin = req_header(req, "Origin");
+    resp_apply_cors(resp, origin, cfg.cors_origins[..]);
+    resp_set_header(resp, "X-Trace-Id", req.trace_id[..]);
+
+    if req.method[..] == "OPTIONS" {
+        resp_empty(resp, 204);
+        if !write_response_ex(peer, resp, keep_alive, wire_buf) || !keep_alive { return 0; }
+        return 1;
+    }
+
+    Handler(req, resp);
+    if !resp.handled {
+        resp_json(resp, 404, "{\"error\":\"not_found\",\"message\":\"Route not found\"}");
+    }
+    if resp.streamed { return 0; }
+    if !write_response_ex(peer, resp, keep_alive, wire_buf) || !keep_alive { return 0; }
+    return 1;
+}
+
+// Serve up to `cfg.keepalive_max_requests` HTTP/1.1 requests over one TCP socket,
+// reusing Request, Response, read, and write buffers with zero per-request re-allocation.
+// Note: Call a helper function inside the trailing `Handler` block rather than `return;`.
+fn serve_connection<Handler>(peer: i64, cfg: const ServerConfig&) -> i32 {
+    let _ = net::set_timeout(peer, cfg.read_timeout_ms, cfg.write_timeout_ms);
+    var req = Request { .. };
+    var resp = Response { .. };
+    var read_buf: u8[>..] = [];
+    var wire_buf: u8[>..] = [];
+    var served: i32 = 0;
+
+    loop {
+        if served == 1 && cfg.keepalive_timeout_ms != cfg.read_timeout_ms {
+            let _ = net::set_timeout(peer, cfg.keepalive_timeout_ms, cfg.write_timeout_ms);
+        }
+        let keep = serve_step(peer, cfg, read_buf, wire_buf, req, resp, served) { rq, rs =>
+            Handler(rq, rs);
+        };
+        if keep <= 0 { break; }
+    }
+    return served;
 }
 
 fn serve_one<Handler>(peer: i64, cfg: const ServerConfig&) {
     let _ = net::set_timeout(peer, cfg.read_timeout_ms, cfg.write_timeout_ms);
     var req = Request { .. };
     var resp = Response { .. };
+    var wire_buf: u8[>..] = [];
     let rc = read_request(peer, cfg.max_body_bytes, req);
     if rc == 0 { return; }
     if rc == -2 {
         resp_json(resp, 413, "{\"error\":\"payload_too_large\",\"message\":\"Request body exceeds limit\"}");
-        let _ = write_response(peer, resp);
+        let _ = write_response_ex(peer, resp, false, wire_buf);
         return;
     }
     if rc < 0 {
         resp_json(resp, 400, "{\"error\":\"bad_request\",\"message\":\"Malformed HTTP request\"}");
-        let _ = write_response(peer, resp);
+        let _ = write_response_ex(peer, resp, false, wire_buf);
         return;
     }
 
@@ -716,7 +931,7 @@ fn serve_one<Handler>(peer: i64, cfg: const ServerConfig&) {
 
     if req.method[..] == "OPTIONS" {
         resp_empty(resp, 204);
-        let _ = write_response(peer, resp);
+        let _ = write_response_ex(peer, resp, false, wire_buf);
         return;
     }
 
@@ -724,5 +939,5 @@ fn serve_one<Handler>(peer: i64, cfg: const ServerConfig&) {
     if !resp.handled {
         resp_json(resp, 404, "{\"error\":\"not_found\",\"message\":\"Route not found\"}");
     }
-    let _ = write_response(peer, resp);
+    let _ = write_response_ex(peer, resp, false, wire_buf);
 }
