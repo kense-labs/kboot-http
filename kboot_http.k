@@ -118,7 +118,7 @@ extern fn listen_open_raw(host: const u8[:], port: i32, reuse_port: i32) -> i32 
 extern fn reactor_attach_raw(listen_fd: i32, shared_listen: i32) -> u64 = "kboot_reactor_attach";
 extern fn reactor_open_raw(host: const u8[:], port: i32, reuse_port: i32) -> u64 = "kboot_reactor_open";
 extern fn reactor_local_port(r: u64) -> i32 = "kboot_reactor_local_port";
-extern fn reactor_wait_raw(r: u64, timeout_ms: i32, out_fds: i64[64]&, max_out: i32) -> i32 = "kboot_reactor_wait";
+extern fn reactor_wait_raw(r: u64, timeout_ms: i32, out_fds: i64[128]&, max_out: i32) -> i32 = "kboot_reactor_wait";
 extern fn reactor_close_peer(r: u64, fd: i64) = "kboot_reactor_close_peer";
 extern fn reactor_close(r: u64) = "kboot_reactor_close";
 extern fn fast_recv(fd: i64, out: u8[>..]&, max_bytes: i64) -> i64 = "kboot_fast_recv";
@@ -128,6 +128,15 @@ extern fn stop_forked_workers() = "kboot_stop_forked_workers";
 extern fn match_route_fast_raw(pattern: const u8[:], actual: const u8[:],
                                n0: i64[8]&, n1: i64[8]&, v0: i64[8]&, v1: i64[8]&) -> i32 = "kboot_match_route_fast";
 extern fn fast_send_200_json(fd: i64, body: const u8[:], keep_alive: i32) -> i32 = "kboot_fast_send_200_json";
+extern fn append_200_json(wire: u8[>..]&, body: const u8[:], keep_alive: i32) = "kboot_append_200_json";
+extern fn http_parse_head_fast_raw(raw: const u8[:], out: i64[16]&) -> i32 = "kboot_http_parse_head_fast";
+extern fn recv_and_parse_head_raw(fd: i64, raw: u8[>..]&, max_bytes: i64, out: i64[16]&) -> i32 = "kboot_recv_and_parse_head";
+extern fn rt_create() -> u64 = "kboot_rt_create";
+extern fn rt_free(rt: u64) = "kboot_rt_free";
+extern fn rt_add_raw(rt: u64, method: const u8[:], pattern: const u8[:], route_id: i32) -> i32 = "kboot_rt_add";
+extern fn rt_match_raw(rt: u64, method: const u8[:], path: const u8[:],
+                       v0: i64[8]&, v1: i64[8]&, meta_out: i32[2]&) -> i32 = "kboot_rt_match";
+extern fn rt_param_idx_raw(rt: u64, meta_idx: i32, name: const u8[:]) -> i32 = "kboot_rt_param_idx";
 
 root struct Request {
     method: u8[..15] = "GET",
@@ -144,6 +153,10 @@ root struct Request {
     fast_p_n1: i64[8] = [0; 8],
     fast_p_v0: i64[8] = [0; 8],
     fast_p_v1: i64[8] = [0; 8],
+    fast_rt: u64 = 0,
+    fast_rt_meta: i32 = -1,
+    fast_auth_v0: i64 = -1,
+    fast_auth_v1: i64 = -1,
     raw_hdrs: u8[>..] = [],
     headers: HeaderKV[>..<] = [],
     params: ParamKV[>..<] = [],
@@ -169,6 +182,10 @@ fn req_reset(req: Request&) {
     req.trace_id = "";
     req.sock = -1;
     req.fast_p_count = 0;
+    req.fast_rt = 0;
+    req.fast_rt_meta = -1;
+    req.fast_auth_v0 = -1;
+    req.fast_auth_v1 = -1;
     if req.raw_hdrs.len > 0 { req.raw_hdrs.clear(); }
     if req.headers.len > 0 { req.headers.clear(); }
     if req.params.len > 0 { req.params.clear(); }
@@ -208,9 +225,14 @@ fn req_header(req: const Request&, name: const u8[:]) -> const u8[:] {
 }
 
 fn req_bearer(req: const Request&) -> const u8[:] {
-    let auth = trim(req_header(req, "Authorization"));
-    if auth.len > 7 && eq_fold(auth[..7], "Bearer ") {
-        return trim(auth[7..]);
+    // O(1) fast path when Authorization offsets were captured during SIMD HTTP head parse
+    let auth = if req.fast_auth_v0 >= 0 && req.fast_auth_v1 <= req.raw_hdrs.len {
+        req.raw_hdrs[req.fast_auth_v0..req.fast_auth_v1]
+    } else {
+        trim(req_header(req, "Authorization"))
+    };
+    if auth.len > 7 && (starts_with(auth, "Bearer ") || eq_fold(auth[..7], "Bearer ")) {
+        return if auth[7] > 32 && auth[auth.len - 1] > 32 { auth[7..] } else { trim(auth[7..]) };
     }
     return "";
 }
@@ -257,6 +279,13 @@ fn req_query(req: const Request&, name: const u8[:], out: u8[>..]&) -> bool {
 }
 
 fn req_param(req: const Request&, name: const u8[:]) -> const u8[:] {
+    if req.fast_rt != 0 && req.fast_rt_meta >= 0 {
+        let idx = rt_param_idx_raw(req.fast_rt, req.fast_rt_meta, name);
+        if idx >= 0 && idx < req.fast_p_count {
+            return req.path[req.fast_p_v0[idx]..req.fast_p_v1[idx]];
+        }
+        return "";
+    }
     for i in req.fast_p_count {
         if req.fast_p_pat[req.fast_p_n0[i]..req.fast_p_n1[i]] == name {
             return req.path[req.fast_p_v0[i]..req.fast_p_v1[i]];
@@ -268,6 +297,23 @@ fn req_param(req: const Request&, name: const u8[:]) -> const u8[:] {
         }
     }
     return "";
+}
+
+fn rt_add(rt: u64, method: const u8[:], pattern: const u8[:], route_id: i32) -> bool {
+    return rt_add_raw(rt, method, pattern, route_id) != 0;
+}
+
+// Match `req` against a compiled RouteTable (O(1) static hash + O(depth) flat segment trie).
+// Note: `rt` must outlive `req` while `req_param` is queried on the matched request.
+fn rt_match(rt: u64, req: Request&) -> i32 {
+    var meta: i32[2] = [0, -1];
+    let rid = rt_match_raw(rt, req.method[..], req.path[..], req.fast_p_v0, req.fast_p_v1, meta);
+    if rid < 0 { return -1; }
+    if req.params.len > 0 { req.params.clear(); }
+    req.fast_p_count = meta[0];
+    req.fast_rt = rt;
+    req.fast_rt_meta = meta[1];
+    return rid;
 }
 
 fn resp_set_header(resp: Response&, name: const u8[:], value: const u8[:]) {
@@ -594,6 +640,8 @@ fn match_route(method: const u8[:], pattern: const u8[:], req: Request&) -> bool
     let alen = actual.len;
     if plen == alen && pattern == actual {
         req.fast_p_count = 0;
+        req.fast_rt = 0;
+        req.fast_rt_meta = -1;
         if req.params.len > 0 { req.params.clear(); }
         return true;
     }
@@ -606,6 +654,8 @@ fn match_route(method: const u8[:], pattern: const u8[:], req: Request&) -> bool
             if req.params.len > 0 { req.params.clear(); }
             if rc > 0 { req.fast_p_pat = pattern; }
             req.fast_p_count = rc;
+            req.fast_rt = 0;
+            req.fast_rt_meta = -1;
             return true;
         }
     }
@@ -1149,100 +1199,71 @@ fn append_dec_i64(out: u8[>..]&, v: i64) {
     }
 }
 
-// Ultra-fast single-pass HTTP/1.1 Keep-Alive request reader over non-blocking kqueue/epoll fd.
+// Ultra-fast SIMD C-parsed HTTP/1.1 Keep-Alive & Pipelined request reader over non-blocking fd.
+// Uses O(1) cursor `raw_pos` (zero memmove across pipelined requests in the same recv buffer!).
 // Returns: 1 = complete request parsed, 2 = need more bytes (EAGAIN), 0 = clean EOF, -1 = bad, -2 = too large.
-fn read_request_fast(fd: i64, max_body: i64, raw: u8[>..]&, req: Request&,
-                     keep_alive_out: bool&, origin_v0: i64&, origin_v1: i64&) -> i32 {
-    var hdr_end: i64 = -1;
+fn read_request_fast_cursor(fd: i64, max_body: i64, raw: u8[>..]&, raw_pos: i64&, req: Request&,
+                            keep_alive_out: bool&, origin_v0: i64&, origin_v1: i64&) -> i32 {
     let max_hdr: i64 = 32768;
+    var pinfo: i64[16] = [0; 16];
 
-    loop {
-        let rlen = raw.len;
-        if rlen >= 4 {
-            var i: i64 = 0;
-            while i + 3 < rlen {
-                if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' {
-                    hdr_end = i;
-                    break;
+    if raw.len == raw_pos {
+        let fr = recv_and_parse_head_raw(fd, raw, 16384, pinfo);
+        if fr == 2 { return 2; }
+        if fr == 0 { return 0; }
+        if fr < 0 { return -1; }
+        if fr != 1 {
+            loop {
+                let avail = raw.len - raw_pos;
+                if avail >= 4 {
+                    let pr = http_parse_head_fast_raw(raw[raw_pos..], pinfo);
+                    if pr == 1 { break; }
+                    if pr < 0 { return -1; }
                 }
-                i += 1;
-            }
-            if hdr_end >= 0 { break; }
-        }
-        if rlen >= max_hdr { return -2; }
-        let n = fast_recv(fd, raw, 16384);
-        if n == -2 { return 2; }
-        if n == 0 { return if raw.len == 0 { 0 } else { -1 }; }
-        if n < 0 { return -1; }
-    }
-
-    // Request line: METHOD TARGET HTTP/1.1
-    var first_crlf = hdr_end;
-    var li: i64 = 0;
-    while li + 1 < hdr_end {
-        if raw[li] == '\r' && raw[li + 1] == '\n' { first_crlf = li; break; }
-        li += 1;
-    }
-    var sp1: i64 = 0;
-    while sp1 < first_crlf && raw[sp1] != ' ' { sp1 += 1; }
-    if sp1 == 0 || sp1 >= first_crlf { return -1; }
-    var sp2 = sp1 + 1;
-    while sp2 < first_crlf && raw[sp2] != ' ' { sp2 += 1; }
-    if sp2 <= sp1 + 1 || sp2 >= first_crlf { return -1; }
-
-    let meth = raw[..sp1];
-    let target = raw[sp1 + 1..sp2];
-    let ver = raw[sp2 + 1..first_crlf];
-
-    // Single pass over headers: capture Connection, Content-Length, Transfer-Encoding, Origin, X-Trace-Id, X-Forwarded-For
-    var has_cl = false;
-    var cl_val: i64 = 0;
-    var is_chunked = false;
-    var conn_close = false;
-    var conn_ka = false;
-    var trace_v0: i64 = -1; var trace_v1: i64 = -1;
-    var xff_v0: i64 = -1; var xff_v1: i64 = -1;
-    origin_v0 = -1; origin_v1 = -1;
-
-    let hdrs_start = if first_crlf < hdr_end { first_crlf + 2 } else { hdr_end };
-    var hpos = hdrs_start;
-    while hpos < hdr_end {
-        var hend = hpos;
-        while hend < hdr_end && raw[hend] != '\r' { hend += 1; }
-        var col = hpos;
-        while col < hend && raw[col] != ':' { col += 1; }
-        if col > hpos && col < hend {
-            let k = raw[hpos..col];
-            var vs = col + 1;
-            while vs < hend && (raw[vs] == ' ' || raw[vs] == '\t') { vs += 1; }
-            var ve = hend;
-            while ve > vs && (raw[ve - 1] == ' ' || raw[ve - 1] == '\t') { ve -= 1; }
-            let klen = k.len;
-            let k0 = k[0];
-            if (k0 == 'C' || k0 == 'c') {
-                if klen == 10 && eq_fold(k, "Connection") {
-                    if find_fold(raw[vs..ve], "close") >= 0 { conn_close = true; }
-                    else if find_fold(raw[vs..ve], "keep-alive") >= 0 { conn_ka = true; }
-                } else if klen == 14 && eq_fold(k, "Content-Length") {
-                    let cv, okc = parse_int(raw[vs..ve], 10);
-                    if !okc || cv < 0 { return -1; }
-                    has_cl = true;
-                    cl_val = cv;
-                }
-            } else if (k0 == 'T' || k0 == 't') && klen == 17 && eq_fold(k, "Transfer-Encoding") {
-                if find_fold(raw[vs..ve], "chunked") >= 0 { is_chunked = true; }
-            } else if (k0 == 'O' || k0 == 'o') && klen == 6 && eq_fold(k, "Origin") {
-                origin_v0 = vs - hdrs_start; origin_v1 = ve - hdrs_start;
-            } else if (k0 == 'X' || k0 == 'x') {
-                if klen == 10 && eq_fold(k, "X-Trace-Id") {
-                    trace_v0 = vs - hdrs_start; trace_v1 = ve - hdrs_start;
-                } else if klen == 15 && eq_fold(k, "X-Forwarded-For") {
-                    xff_v0 = vs - hdrs_start; xff_v1 = ve - hdrs_start;
-                }
+                if avail >= max_hdr { return -2; }
+                let n = fast_recv(fd, raw, 16384);
+                if n == -2 { return 2; }
+                if n == 0 { return if raw.len == raw_pos { 0 } else { -1 }; }
+                if n < 0 { return -1; }
             }
         }
-        hpos = if hend + 2 <= hdr_end { hend + 2 } else { hdr_end };
+    } else {
+        loop {
+            let avail = raw.len - raw_pos;
+            if avail >= 4 {
+                let pr = http_parse_head_fast_raw(raw[raw_pos..], pinfo);
+                if pr == 1 { break; }
+                if pr < 0 { return -1; }
+            }
+            if avail >= max_hdr { return -2; }
+            let n = fast_recv(fd, raw, 16384);
+            if n == -2 { return 2; }
+            if n == 0 { return if raw.len == raw_pos { 0 } else { -1 }; }
+            if n < 0 { return -1; }
+        }
     }
+
+    let base = raw_pos;
+    let hdr_end = base + pinfo[0];
+    let sp1 = base + pinfo[1];
+    let target_start = base + pinfo[2];
+    let target_end = base + pinfo[3];
+    let ver_start = base + pinfo[4];
+    let ver_end = base + pinfo[5];
+    let hdrs_start = base + pinfo[6];
+    let flags = pinfo[7];
+    let has_cl = (flags & 1) != 0;
+    let is_chunked = (flags & 2) != 0;
+    let conn_close = (flags & 4) != 0;
+    let conn_ka = (flags & 8) != 0;
+    let has_pct = (flags & 16) != 0;
+    let is_http11 = (flags & 32) != 0;
+    let has_xff = (flags & 64) != 0;
+    let cl_val = pinfo[8];
+    let qm_off = pinfo[9];
+    origin_v0 = pinfo[10]; origin_v1 = pinfo[11];
+    let auth_v0 = pinfo[12]; let auth_v1 = pinfo[13];
+    let trace_v0 = pinfo[14]; let trace_v1 = pinfo[15];
 
     let body_start = hdr_end + 4;
     if has_cl {
@@ -1256,28 +1277,26 @@ fn read_request_fast(fd: i64, max_body: i64, raw: u8[>..]&, req: Request&,
         }
     }
 
-    // Populate Request cleanly without resetting unused fixed buffers on every request
     req.sock = fd;
     req.fast_p_count = 0;
+    req.fast_rt = 0;
+    req.fast_rt_meta = -1;
+    req.fast_auth_v0 = auth_v0;
+    req.fast_auth_v1 = auth_v1;
     if req.raw_hdrs.len > 0 { req.raw_hdrs.clear(); }
     if req.headers.len > 0 { req.headers.clear(); }
     if req.params.len > 0 { req.params.clear(); }
     if req.body.len > 0 { req.body.clear(); }
     if req.trace_id.len > 0 { req.trace_id = ""; }
     if req.query.len > 0 { req.query = ""; }
+
+    let meth = raw[base..sp1];
+    let target = raw[target_start..target_end];
+    let ver = raw[ver_start..ver_end];
     req.method = if meth.len <= 15 { meth } else { meth[..15] };
     req.http_version = if ver.len <= 15 { ver } else { ver[..15] };
 
-    var qm: i64 = -1;
-    var has_pct = false;
-    var ti: i64 = 0;
-    while ti < target.len {
-        let tc = target[ti];
-        if tc == '?' { qm = ti; break; }
-        if tc == '%' { has_pct = true; }
-        ti += 1;
-    }
-    let raw_path = if qm >= 0 { target[..qm] } else { target };
+    let raw_path = if qm_off >= 0 { target[..qm_off] } else { target };
     if !has_pct {
         req.path = if raw_path.len <= 511 { raw_path } else { raw_path[..511] };
     } else {
@@ -1285,7 +1304,7 @@ fn read_request_fast(fd: i64, max_body: i64, raw: u8[>..]&, req: Request&,
         url_decode(raw_path, clean_p, false);
         req.path = kboot_ddd::clip(clean_p[..], 511);
     }
-    if qm >= 0 { req.query = kboot_ddd::clip(target[qm + 1..], 511); }
+    if qm_off >= 0 { req.query = kboot_ddd::clip(target[qm_off + 1..], 511); }
 
     if hdr_end > hdrs_start {
         req.raw_hdrs.append(raw[hdrs_start..hdr_end]);
@@ -1293,14 +1312,16 @@ fn read_request_fast(fd: i64, max_body: i64, raw: u8[>..]&, req: Request&,
     if trace_v0 >= 0 {
         req.trace_id = kboot_ddd::clip(req.raw_hdrs[trace_v0..trace_v1], 63);
     }
-    if xff_v0 >= 0 {
-        let xff = req.raw_hdrs[xff_v0..xff_v1];
-        let comma = find(xff, ",");
-        let hop = if comma < 0 { trim(xff) } else { trim(xff[..comma]) };
-        if hop.len > 0 { req.remote_ip = kboot_ddd::clip(hop, 63); }
+    if has_xff {
+        let xff = req_header(req, "X-Forwarded-For");
+        if xff.len > 0 {
+            let comma = find(xff, ",");
+            let hop = if comma < 0 { trim(xff) } else { trim(xff[..comma]) };
+            if hop.len > 0 { req.remote_ip = kboot_ddd::clip(hop, 63); }
+        }
     }
 
-    keep_alive_out = if conn_close { false } else if ver == "HTTP/1.1" { true } else { conn_ka };
+    keep_alive_out = if conn_close { false } else if is_http11 { true } else { conn_ka };
 
     if is_chunked {
         loop {
@@ -1309,7 +1330,7 @@ fn read_request_fast(fd: i64, max_body: i64, raw: u8[>..]&, req: Request&,
             if decode_chunked_consumed(raw[body_start..], decoded, chunk_consumed) {
                 if decoded.len > max_body { return -2; }
                 req.body.append(decoded[..]);
-                buf_consume_prefix(raw, body_start + chunk_consumed);
+                raw_pos = body_start + chunk_consumed;
                 return 1;
             }
             if raw.len - body_start > max_body + 65536 { return -2; }
@@ -1319,11 +1340,49 @@ fn read_request_fast(fd: i64, max_body: i64, raw: u8[>..]&, req: Request&,
         }
     } else if has_cl {
         if cl_val > 0 { req.body.append(raw[body_start..body_start + cl_val]); }
-        buf_consume_prefix(raw, body_start + cl_val);
+        raw_pos = body_start + cl_val;
     } else {
-        buf_consume_prefix(raw, body_start);
+        raw_pos = body_start;
     }
     return 1;
+}
+
+fn read_request_fast(fd: i64, max_body: i64, raw: u8[>..]&, req: Request&,
+                     keep_alive_out: bool&, origin_v0: i64&, origin_v1: i64&) -> i32 {
+    var pos: i64 = 0;
+    let rc = read_request_fast_cursor(fd, max_body, raw, pos, req, keep_alive_out, origin_v0, origin_v1);
+    if rc == 1 { buf_consume_prefix(raw, pos); }
+    return rc;
+}
+
+// Append HTTP/1.1 response into `wire` (used for coalesced HTTP/1.1 pipelining burst flushes).
+fn append_response_wire(resp: const Response&, keep_alive: bool, wire: u8[>..]&) {
+    if resp.streamed { return; }
+    if resp.status == 200 && resp.headers.len == 0 && resp.content_type[..] == "application/json; charset=utf-8" {
+        append_200_json(wire, resp.body[..], if keep_alive { 1 } else { 0 });
+        return;
+    }
+    wire.append("HTTP/1.1 ");
+    append_dec_i64(wire, resp.status);
+    wire.push(' ');
+    wire.append(status_reason(resp.status));
+    wire.append("\r\n");
+    if resp.content_type.len > 0 && resp.status != 204 && resp.status != 304 {
+        wire.append("Content-Type: ");
+        wire.append(resp.content_type[..]);
+        wire.append("\r\n");
+    }
+    wire.append("Content-Length: ");
+    append_dec_i64(wire, resp.body.len);
+    wire.append(if keep_alive { "\r\nConnection: keep-alive\r\n" } else { "\r\nConnection: close\r\n" });
+    for i in resp.headers.len {
+        wire.append(resp.headers[i].name[..]);
+        wire.append(": ");
+        wire.append(resp.headers[i].value[..]);
+        wire.append("\r\n");
+    }
+    wire.append("\r\n");
+    if resp.body.len > 0 { wire.append(resp.body[..]); }
 }
 
 // Single-syscall coalesced fast HTTP/1.1 response writer (1 C call + 1 send() on common 200 JSON path).
@@ -1356,32 +1415,41 @@ fn write_response_fast(fd: i64, resp: const Response&, keep_alive: bool, wire: u
     wire.append("\r\n");
     if resp.body.len > 0 && resp.body.len <= 65536 {
         wire.append(resp.body[..]);
-        return fast_send(fd, wire[..]) != 0;
+        let ok = fast_send(fd, wire[..]) != 0;
+        wire.clear();
+        return ok;
     }
-    if fast_send(fd, wire[..]) == 0 { return false; }
+    let ok_h = fast_send(fd, wire[..]) != 0;
+    wire.clear();
+    if !ok_h { return false; }
     if resp.body.len > 0 { return fast_send(fd, resp.body[..]) != 0; }
     return true;
 }
 
-// Fast non-blocking Keep-Alive request step for native kqueue/epoll reactor.
-// Returns: 1 = served & keep-alive open, 2 = EAGAIN (park partial bytes), 0 = close peer.
-fn serve_step_fast<Handler>(fd: i64, cfg: const ServerConfig&, read_buf: u8[>..]&, wire_buf: u8[>..]&,
-                            req: Request&, resp: Response&) -> i32 {
+// Fast non-blocking Keep-Alive + Pipelined request step with O(1) cursor and coalesced response buffering.
+// When `defer_flush` is true and more pipelined bytes remain in `read_buf[raw_pos..]`, appends to `wire_buf`
+// so the caller flushes an entire pipelined burst in ONE single send() syscall!
+fn serve_step_pipe<Handler>(fd: i64, cfg: const ServerConfig&, read_buf: u8[>..]&, raw_pos: i64&,
+                            wire_buf: u8[>..]&, req: Request&, resp: Response&) -> i32 {
     var ka = true;
     var ov0: i64 = -1;
     var ov1: i64 = -1;
-    let rc = read_request_fast(fd, cfg.max_body_bytes, read_buf, req, ka, ov0, ov1);
+    let rc = read_request_fast_cursor(fd, cfg.max_body_bytes, read_buf, raw_pos, req, ka, ov0, ov1);
     if rc == 2 { return 2; }
     if rc == 0 { return 0; }
     resp_reset(resp);
     if rc == -2 {
         resp_json(resp, 413, "{\"error\":\"payload_too_large\",\"message\":\"Request body exceeds limit\"}");
-        let _ = write_response_fast(fd, resp, false, wire_buf);
+        append_response_wire(resp, false, wire_buf);
+        let _ = fast_send(fd, wire_buf[..]);
+        wire_buf.clear();
         return 0;
     }
     if rc < 0 {
         resp_json(resp, 400, "{\"error\":\"bad_request\",\"message\":\"Malformed HTTP request\"}");
-        let _ = write_response_fast(fd, resp, false, wire_buf);
+        append_response_wire(resp, false, wire_buf);
+        let _ = fast_send(fd, wire_buf[..]);
+        wire_buf.clear();
         return 0;
     }
 
@@ -1395,7 +1463,12 @@ fn serve_step_fast<Handler>(fd: i64, cfg: const ServerConfig&, read_buf: u8[>..]
 
     if req.method[..] == "OPTIONS" {
         resp_empty(resp, 204);
-        if !write_response_fast(fd, resp, keep_alive, wire_buf) || !keep_alive { return 0; }
+        if wire_buf.len == 0 && raw_pos >= read_buf.len {
+            if !write_response_fast(fd, resp, keep_alive, wire_buf) || !keep_alive { return 0; }
+            return 1;
+        }
+        append_response_wire(resp, keep_alive, wire_buf);
+        if !keep_alive { return 0; }
         return 1;
     }
 
@@ -1404,8 +1477,31 @@ fn serve_step_fast<Handler>(fd: i64, cfg: const ServerConfig&, read_buf: u8[>..]
         resp_json(resp, 404, "{\"error\":\"not_found\",\"message\":\"Route not found\"}");
     }
     if resp.streamed { return 0; }
-    if !write_response_fast(fd, resp, keep_alive, wire_buf) || !keep_alive { return 0; }
+
+    // Single non-pipelined request fast path: 0 extra copy, 1 send() syscall
+    if wire_buf.len == 0 && raw_pos >= read_buf.len {
+        if !write_response_fast(fd, resp, keep_alive, wire_buf) || !keep_alive { return 0; }
+        return 1;
+    }
+    // Pipelined burst path: coalesce multiple responses into wire_buf for 1 single send() syscall
+    append_response_wire(resp, keep_alive, wire_buf);
+    if !keep_alive { return 0; }
     return 1;
+}
+
+// Backwards-compatible wrapper for direct callers of `serve_step_fast`.
+fn serve_step_fast<Handler>(fd: i64, cfg: const ServerConfig&, read_buf: u8[>..]&, wire_buf: u8[>..]&,
+                            req: Request&, resp: Response&) -> i32 {
+    var pos: i64 = 0;
+    wire_buf.clear();
+    let st = serve_step_pipe(fd, cfg, read_buf, pos, wire_buf, req, resp) { rq, rs => Handler(rq, rs); };
+    if pos > 0 { buf_consume_prefix(read_buf, pos); }
+    if wire_buf.len > 0 {
+        let ok = fast_send(fd, wire_buf[..]) != 0;
+        wire_buf.clear();
+        if !ok { return 0; }
+    }
+    return st;
 }
 
 // Handle a single HTTP/1.1 request on an already-readable socket using caller-owned reusable buffers.
