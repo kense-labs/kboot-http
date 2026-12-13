@@ -113,6 +113,22 @@ struct ParamKV {
     value: u8[..255] = "",
 }
 
+// Native kqueue/epoll HTTP/1.1 Reactor + TCP_NODELAY + Shared-Listener Multi-Process bindings (kboot_http.build)
+extern fn listen_open_raw(host: const u8[:], port: i32, reuse_port: i32) -> i32 = "kboot_listen_open";
+extern fn reactor_attach_raw(listen_fd: i32, shared_listen: i32) -> u64 = "kboot_reactor_attach";
+extern fn reactor_open_raw(host: const u8[:], port: i32, reuse_port: i32) -> u64 = "kboot_reactor_open";
+extern fn reactor_local_port(r: u64) -> i32 = "kboot_reactor_local_port";
+extern fn reactor_wait_raw(r: u64, timeout_ms: i32, out_fds: i64[64]&, max_out: i32) -> i32 = "kboot_reactor_wait";
+extern fn reactor_close_peer(r: u64, fd: i64) = "kboot_reactor_close_peer";
+extern fn reactor_close(r: u64) = "kboot_reactor_close";
+extern fn fast_recv(fd: i64, out: u8[>..]&, max_bytes: i64) -> i64 = "kboot_fast_recv";
+extern fn fast_send(fd: i64, data: const u8[:]) -> i32 = "kboot_fast_send";
+extern fn fork_workers(total_workers: i32) -> i32 = "kboot_fork_workers";
+extern fn stop_forked_workers() = "kboot_stop_forked_workers";
+extern fn match_route_fast_raw(pattern: const u8[:], actual: const u8[:],
+                               n0: i64[8]&, n1: i64[8]&, v0: i64[8]&, v1: i64[8]&) -> i32 = "kboot_match_route_fast";
+extern fn fast_send_200_json(fd: i64, body: const u8[:], keep_alive: i32) -> i32 = "kboot_fast_send_200_json";
+
 root struct Request {
     method: u8[..15] = "GET",
     raw_target: u8[..1023] = "/",
@@ -122,6 +138,13 @@ root struct Request {
     remote_ip: u8[..63] = "127.0.0.1",
     trace_id: u8[..63] = "",
     sock: i64 = -1,
+    fast_p_count: i32 = 0,
+    fast_p_pat: u8[..255] = "",
+    fast_p_n0: i64[8] = [0; 8],
+    fast_p_n1: i64[8] = [0; 8],
+    fast_p_v0: i64[8] = [0; 8],
+    fast_p_v1: i64[8] = [0; 8],
+    raw_hdrs: u8[>..] = [],
     headers: HeaderKV[>..<] = [],
     params: ParamKV[>..<] = [],
     body: u8[>..] = [],
@@ -145,9 +168,11 @@ fn req_reset(req: Request&) {
     req.remote_ip = "127.0.0.1";
     req.trace_id = "";
     req.sock = -1;
-    req.headers.clear();
-    req.params.clear();
-    req.body.clear();
+    req.fast_p_count = 0;
+    if req.raw_hdrs.len > 0 { req.raw_hdrs.clear(); }
+    if req.headers.len > 0 { req.headers.clear(); }
+    if req.params.len > 0 { req.params.clear(); }
+    if req.body.len > 0 { req.body.clear(); }
 }
 
 fn resp_reset(resp: Response&) {
@@ -155,8 +180,8 @@ fn resp_reset(resp: Response&) {
     resp.content_type = "application/json; charset=utf-8";
     resp.streamed = false;
     resp.handled = false;
-    resp.headers.clear();
-    resp.body.clear();
+    if resp.headers.len > 0 { resp.headers.clear(); }
+    if resp.body.len > 0 { resp.body.clear(); }
 }
 
 fn req_header(req: const Request&, name: const u8[:]) -> const u8[:] {
@@ -164,6 +189,20 @@ fn req_header(req: const Request&, name: const u8[:]) -> const u8[:] {
         if eq_fold(req.headers[i].name[..], name) {
             return req.headers[i].value[..];
         }
+    }
+    let rh = req.raw_hdrs[..];
+    var pos: i64 = 0;
+    let rlen = rh.len;
+    while pos < rlen {
+        var end = pos;
+        while end < rlen && rh[end] != '\r' && rh[end] != '\n' { end += 1; }
+        var col = pos;
+        while col < end && rh[col] != ':' { col += 1; }
+        if col > pos && col < end && eq_fold(trim(rh[pos..col]), name) {
+            return trim(rh[col + 1..end]);
+        }
+        pos = end + 1;
+        if pos < rlen && rh[pos] == '\n' { pos += 1; }
     }
     return "";
 }
@@ -218,6 +257,11 @@ fn req_query(req: const Request&, name: const u8[:], out: u8[>..]&) -> bool {
 }
 
 fn req_param(req: const Request&, name: const u8[:]) -> const u8[:] {
+    for i in req.fast_p_count {
+        if req.fast_p_pat[req.fast_p_n0[i]..req.fast_p_n1[i]] == name {
+            return req.path[req.fast_p_v0[i]..req.fast_p_v1[i]];
+        }
+    }
     for i in req.params.len {
         if req.params[i].name[..] == name {
             return req.params[i].value[..];
@@ -534,30 +578,61 @@ fn clip_maybe_decode(seg: const u8[:]) -> u8[..255] {
     return kboot_ddd::clip(decoded[..], 255);
 }
 
+fn scan_byte(s: const u8[:], start: i64, needle: u8) -> i64 {
+    var i = start;
+    while i < s.len {
+        if s[i] == needle { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
 fn match_route(method: const u8[:], pattern: const u8[:], req: Request&) -> bool {
-    if method != "*" && req.method[..] != method && !eq_fold(method, req.method[..]) { return false; }
+    if req.method[..] != method && method != "*" && !eq_fold(method, req.method[..]) { return false; }
     let actual = req.path[..];
-    if pattern == actual {
+    let plen = pattern.len;
+    let alen = actual.len;
+    if plen == alen && pattern == actual {
+        req.fast_p_count = 0;
         if req.params.len > 0 { req.params.clear(); }
         return true;
     }
-    if pattern.len == 0 || actual.len == 0 || pattern[0] != '/' || actual[0] != '/' { return false; }
 
-    // Store only matched slice offsets on stack (256 bytes total, zero ParamKV copies on mismatch!)
+    // Zero-alloc single-pass C pointer matcher (no bounds/overflow traps, no libc calls)
+    if plen <= 255 {
+        let rc = match_route_fast_raw(pattern, actual, req.fast_p_n0, req.fast_p_n1, req.fast_p_v0, req.fast_p_v1);
+        if rc == -1 { return false; }
+        if rc >= 0 {
+            if req.params.len > 0 { req.params.clear(); }
+            if rc > 0 { req.fast_p_pat = pattern; }
+            req.fast_p_count = rc;
+            return true;
+        }
+    }
+    return match_route_slow(pattern, actual, req);
+}
+
+// Out-of-line fallback for wildcards (`*name` / `{name...}`), percent-encoded params, or patterns >255 bytes.
+// Kept separate so `match_route` has a zero-array stack frame on the hot path.
+fn match_route_slow(pattern: const u8[:], actual: const u8[:], req: Request&) -> bool {
+    let plen = pattern.len;
+    let alen = actual.len;
+    if plen == 0 || alen == 0 || pattern[0] != '/' || actual[0] != '/' { return false; }
     var p_n0: i64[8] = [0; 8];
     var p_n1: i64[8] = [0; 8];
     var p_v0: i64[8] = [0; 8];
     var p_v1: i64[8] = [0; 8];
-    var pcount: i64 = 0;
+    var pcount: i32 = 0;
     var pi: i64 = 1;
     var ai: i64 = 1;
     loop {
-        let p_slash = find(pattern[pi..], "/");
-        let p_end = if p_slash < 0 { pattern.len } else { pi + p_slash };
+        var p_end = pi;
+        while p_end < plen && pattern[p_end] != '/' { p_end += 1; }
+        let p_more = p_end < plen;
         let p_seg = pattern[pi..p_end];
 
-        // Trailing wildcard segment: `*name` or `{name...}`
-        if p_seg.len > 0 && p_seg[0] == '*' && p_slash < 0 {
+        if !p_more && p_seg.len > 0 && p_seg[0] == '*' {
+            req.fast_p_count = 0;
             req.params.clear();
             for k in pcount {
                 req.params.push(ParamKV {
@@ -569,7 +644,8 @@ fn match_route(method: const u8[:], pattern: const u8[:], req: Request&) -> bool
             req.params.push(ParamKV { name: kboot_ddd::clip(pname, 63), value: clip_maybe_decode(actual[ai..]) });
             return true;
         }
-        if p_seg.len > 5 && p_seg[0] == '{' && ends_with(p_seg, "...}") && p_slash < 0 {
+        if !p_more && p_seg.len > 5 && p_seg[0] == '{' && ends_with(p_seg, "...}") {
+            req.fast_p_count = 0;
             req.params.clear();
             for k in pcount {
                 req.params.push(ParamKV {
@@ -581,29 +657,26 @@ fn match_route(method: const u8[:], pattern: const u8[:], req: Request&) -> bool
             return true;
         }
 
-        let a_slash = find(actual[ai..], "/");
-        let a_end = if a_slash < 0 { actual.len } else { ai + a_slash };
-        let a_seg = actual[ai..a_end];
-
-        let p_more = p_slash >= 0;
-        let a_more = a_slash >= 0;
+        var a_end = ai;
+        while a_end < alen && actual[a_end] != '/' { a_end += 1; }
+        let a_more = a_end < alen;
         if p_more != a_more { return false; }
 
-        if p_seg.len > 1 && p_seg[0] == ':' {
-            if a_seg.len == 0 { return false; }
-            if pcount < 8 {
-                p_n0[pcount] = pi + 1; p_n1[pcount] = p_end;
-                p_v0[pcount] = ai; p_v1[pcount] = a_end;
-                pcount += 1;
-            }
-        } else if p_seg.len > 2 && p_seg[0] == '{' && p_seg[p_seg.len - 1] == '}' {
-            if a_seg.len == 0 { return false; }
+        if p_seg.len > 2 && p_seg[0] == '{' && p_seg[p_seg.len - 1] == '}' {
+            if a_end == ai { return false; }
             if pcount < 8 {
                 p_n0[pcount] = pi + 1; p_n1[pcount] = p_end - 1;
                 p_v0[pcount] = ai; p_v1[pcount] = a_end;
                 pcount += 1;
             }
-        } else if p_seg != a_seg {
+        } else if p_seg.len > 1 && p_seg[0] == ':' {
+            if a_end == ai { return false; }
+            if pcount < 8 {
+                p_n0[pcount] = pi + 1; p_n1[pcount] = p_end;
+                p_v0[pcount] = ai; p_v1[pcount] = a_end;
+                pcount += 1;
+            }
+        } else if p_seg != actual[ai..a_end] {
             return false;
         }
 
@@ -612,6 +685,7 @@ fn match_route(method: const u8[:], pattern: const u8[:], req: Request&) -> bool
         ai = a_end + 1;
     }
 
+    req.fast_p_count = 0;
     req.params.clear();
     for k in pcount {
         req.params.push(ParamKV {
@@ -1055,6 +1129,283 @@ fn should_keep_alive(req: const Request&, cfg: const ServerConfig&, served: i32)
     if find_fold(conn, "close") >= 0 { return false; }
     if req.http_version[..] == "HTTP/1.1" { return true; }
     return find_fold(conn, "keep-alive") >= 0;
+}
+
+// Fast inline decimal i64 formatter (zero format() overhead on HTTP Content-Length).
+fn append_dec_i64(out: u8[>..]&, v: i64) {
+    if v == 0 { out.push('0'); return; }
+    var x = v;
+    if x < 0 { out.push('-'); x = -x; }
+    var tmp: u8[24] = [0; 24];
+    var n: i32 = 0;
+    while x > 0 {
+        tmp[n] = ('0' + (x % 10)) as! u8;
+        x /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        out.push(tmp[n]);
+    }
+}
+
+// Ultra-fast single-pass HTTP/1.1 Keep-Alive request reader over non-blocking kqueue/epoll fd.
+// Returns: 1 = complete request parsed, 2 = need more bytes (EAGAIN), 0 = clean EOF, -1 = bad, -2 = too large.
+fn read_request_fast(fd: i64, max_body: i64, raw: u8[>..]&, req: Request&,
+                     keep_alive_out: bool&, origin_v0: i64&, origin_v1: i64&) -> i32 {
+    var hdr_end: i64 = -1;
+    let max_hdr: i64 = 32768;
+
+    loop {
+        let rlen = raw.len;
+        if rlen >= 4 {
+            var i: i64 = 0;
+            while i + 3 < rlen {
+                if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' {
+                    hdr_end = i;
+                    break;
+                }
+                i += 1;
+            }
+            if hdr_end >= 0 { break; }
+        }
+        if rlen >= max_hdr { return -2; }
+        let n = fast_recv(fd, raw, 16384);
+        if n == -2 { return 2; }
+        if n == 0 { return if raw.len == 0 { 0 } else { -1 }; }
+        if n < 0 { return -1; }
+    }
+
+    // Request line: METHOD TARGET HTTP/1.1
+    var first_crlf = hdr_end;
+    var li: i64 = 0;
+    while li + 1 < hdr_end {
+        if raw[li] == '\r' && raw[li + 1] == '\n' { first_crlf = li; break; }
+        li += 1;
+    }
+    var sp1: i64 = 0;
+    while sp1 < first_crlf && raw[sp1] != ' ' { sp1 += 1; }
+    if sp1 == 0 || sp1 >= first_crlf { return -1; }
+    var sp2 = sp1 + 1;
+    while sp2 < first_crlf && raw[sp2] != ' ' { sp2 += 1; }
+    if sp2 <= sp1 + 1 || sp2 >= first_crlf { return -1; }
+
+    let meth = raw[..sp1];
+    let target = raw[sp1 + 1..sp2];
+    let ver = raw[sp2 + 1..first_crlf];
+
+    // Single pass over headers: capture Connection, Content-Length, Transfer-Encoding, Origin, X-Trace-Id, X-Forwarded-For
+    var has_cl = false;
+    var cl_val: i64 = 0;
+    var is_chunked = false;
+    var conn_close = false;
+    var conn_ka = false;
+    var trace_v0: i64 = -1; var trace_v1: i64 = -1;
+    var xff_v0: i64 = -1; var xff_v1: i64 = -1;
+    origin_v0 = -1; origin_v1 = -1;
+
+    let hdrs_start = if first_crlf < hdr_end { first_crlf + 2 } else { hdr_end };
+    var hpos = hdrs_start;
+    while hpos < hdr_end {
+        var hend = hpos;
+        while hend < hdr_end && raw[hend] != '\r' { hend += 1; }
+        var col = hpos;
+        while col < hend && raw[col] != ':' { col += 1; }
+        if col > hpos && col < hend {
+            let k = raw[hpos..col];
+            var vs = col + 1;
+            while vs < hend && (raw[vs] == ' ' || raw[vs] == '\t') { vs += 1; }
+            var ve = hend;
+            while ve > vs && (raw[ve - 1] == ' ' || raw[ve - 1] == '\t') { ve -= 1; }
+            let klen = k.len;
+            let k0 = k[0];
+            if (k0 == 'C' || k0 == 'c') {
+                if klen == 10 && eq_fold(k, "Connection") {
+                    if find_fold(raw[vs..ve], "close") >= 0 { conn_close = true; }
+                    else if find_fold(raw[vs..ve], "keep-alive") >= 0 { conn_ka = true; }
+                } else if klen == 14 && eq_fold(k, "Content-Length") {
+                    let cv, okc = parse_int(raw[vs..ve], 10);
+                    if !okc || cv < 0 { return -1; }
+                    has_cl = true;
+                    cl_val = cv;
+                }
+            } else if (k0 == 'T' || k0 == 't') && klen == 17 && eq_fold(k, "Transfer-Encoding") {
+                if find_fold(raw[vs..ve], "chunked") >= 0 { is_chunked = true; }
+            } else if (k0 == 'O' || k0 == 'o') && klen == 6 && eq_fold(k, "Origin") {
+                origin_v0 = vs - hdrs_start; origin_v1 = ve - hdrs_start;
+            } else if (k0 == 'X' || k0 == 'x') {
+                if klen == 10 && eq_fold(k, "X-Trace-Id") {
+                    trace_v0 = vs - hdrs_start; trace_v1 = ve - hdrs_start;
+                } else if klen == 15 && eq_fold(k, "X-Forwarded-For") {
+                    xff_v0 = vs - hdrs_start; xff_v1 = ve - hdrs_start;
+                }
+            }
+        }
+        hpos = if hend + 2 <= hdr_end { hend + 2 } else { hdr_end };
+    }
+
+    let body_start = hdr_end + 4;
+    if has_cl {
+        if cl_val > max_body { return -2; }
+        let target_len = body_start + cl_val;
+        while raw.len < target_len {
+            let need = target_len - raw.len;
+            let n = fast_recv(fd, raw, if need > 16384 { 16384 } else { need });
+            if n == -2 { return 2; }
+            if n <= 0 { return -1; }
+        }
+    }
+
+    // Populate Request cleanly without resetting unused fixed buffers on every request
+    req.sock = fd;
+    req.fast_p_count = 0;
+    if req.raw_hdrs.len > 0 { req.raw_hdrs.clear(); }
+    if req.headers.len > 0 { req.headers.clear(); }
+    if req.params.len > 0 { req.params.clear(); }
+    if req.body.len > 0 { req.body.clear(); }
+    if req.trace_id.len > 0 { req.trace_id = ""; }
+    if req.query.len > 0 { req.query = ""; }
+    req.method = if meth.len <= 15 { meth } else { meth[..15] };
+    req.http_version = if ver.len <= 15 { ver } else { ver[..15] };
+
+    var qm: i64 = -1;
+    var has_pct = false;
+    var ti: i64 = 0;
+    while ti < target.len {
+        let tc = target[ti];
+        if tc == '?' { qm = ti; break; }
+        if tc == '%' { has_pct = true; }
+        ti += 1;
+    }
+    let raw_path = if qm >= 0 { target[..qm] } else { target };
+    if !has_pct {
+        req.path = if raw_path.len <= 511 { raw_path } else { raw_path[..511] };
+    } else {
+        var clean_p: u8[>..] = [];
+        url_decode(raw_path, clean_p, false);
+        req.path = kboot_ddd::clip(clean_p[..], 511);
+    }
+    if qm >= 0 { req.query = kboot_ddd::clip(target[qm + 1..], 511); }
+
+    if hdr_end > hdrs_start {
+        req.raw_hdrs.append(raw[hdrs_start..hdr_end]);
+    }
+    if trace_v0 >= 0 {
+        req.trace_id = kboot_ddd::clip(req.raw_hdrs[trace_v0..trace_v1], 63);
+    }
+    if xff_v0 >= 0 {
+        let xff = req.raw_hdrs[xff_v0..xff_v1];
+        let comma = find(xff, ",");
+        let hop = if comma < 0 { trim(xff) } else { trim(xff[..comma]) };
+        if hop.len > 0 { req.remote_ip = kboot_ddd::clip(hop, 63); }
+    }
+
+    keep_alive_out = if conn_close { false } else if ver == "HTTP/1.1" { true } else { conn_ka };
+
+    if is_chunked {
+        loop {
+            var decoded: u8[>..] = [];
+            var chunk_consumed: i64 = 0;
+            if decode_chunked_consumed(raw[body_start..], decoded, chunk_consumed) {
+                if decoded.len > max_body { return -2; }
+                req.body.append(decoded[..]);
+                buf_consume_prefix(raw, body_start + chunk_consumed);
+                return 1;
+            }
+            if raw.len - body_start > max_body + 65536 { return -2; }
+            let n = fast_recv(fd, raw, 16384);
+            if n == -2 { return 2; }
+            if n <= 0 { return -1; }
+        }
+    } else if has_cl {
+        if cl_val > 0 { req.body.append(raw[body_start..body_start + cl_val]); }
+        buf_consume_prefix(raw, body_start + cl_val);
+    } else {
+        buf_consume_prefix(raw, body_start);
+    }
+    return 1;
+}
+
+// Single-syscall coalesced fast HTTP/1.1 response writer (1 C call + 1 send() on common 200 JSON path).
+fn write_response_fast(fd: i64, resp: const Response&, keep_alive: bool, wire: u8[>..]&) -> bool {
+    if resp.streamed { return true; }
+    if resp.status == 200 && resp.headers.len == 0 && resp.content_type[..] == "application/json; charset=utf-8" {
+        return fast_send_200_json(fd, resp.body[..], if keep_alive { 1 } else { 0 }) != 0;
+    }
+    wire.clear();
+
+    wire.append("HTTP/1.1 ");
+    append_dec_i64(wire, resp.status);
+    wire.push(' ');
+    wire.append(status_reason(resp.status));
+    wire.append("\r\n");
+    if resp.content_type.len > 0 && resp.status != 204 && resp.status != 304 {
+        wire.append("Content-Type: ");
+        wire.append(resp.content_type[..]);
+        wire.append("\r\n");
+    }
+    wire.append("Content-Length: ");
+    append_dec_i64(wire, resp.body.len);
+    wire.append(if keep_alive { "\r\nConnection: keep-alive\r\n" } else { "\r\nConnection: close\r\n" });
+    for i in resp.headers.len {
+        wire.append(resp.headers[i].name[..]);
+        wire.append(": ");
+        wire.append(resp.headers[i].value[..]);
+        wire.append("\r\n");
+    }
+    wire.append("\r\n");
+    if resp.body.len > 0 && resp.body.len <= 65536 {
+        wire.append(resp.body[..]);
+        return fast_send(fd, wire[..]) != 0;
+    }
+    if fast_send(fd, wire[..]) == 0 { return false; }
+    if resp.body.len > 0 { return fast_send(fd, resp.body[..]) != 0; }
+    return true;
+}
+
+// Fast non-blocking Keep-Alive request step for native kqueue/epoll reactor.
+// Returns: 1 = served & keep-alive open, 2 = EAGAIN (park partial bytes), 0 = close peer.
+fn serve_step_fast<Handler>(fd: i64, cfg: const ServerConfig&, read_buf: u8[>..]&, wire_buf: u8[>..]&,
+                            req: Request&, resp: Response&) -> i32 {
+    var ka = true;
+    var ov0: i64 = -1;
+    var ov1: i64 = -1;
+    let rc = read_request_fast(fd, cfg.max_body_bytes, read_buf, req, ka, ov0, ov1);
+    if rc == 2 { return 2; }
+    if rc == 0 { return 0; }
+    resp_reset(resp);
+    if rc == -2 {
+        resp_json(resp, 413, "{\"error\":\"payload_too_large\",\"message\":\"Request body exceeds limit\"}");
+        let _ = write_response_fast(fd, resp, false, wire_buf);
+        return 0;
+    }
+    if rc < 0 {
+        resp_json(resp, 400, "{\"error\":\"bad_request\",\"message\":\"Malformed HTTP request\"}");
+        let _ = write_response_fast(fd, resp, false, wire_buf);
+        return 0;
+    }
+
+    let keep_alive = cfg.keepalive_enabled && ka;
+    if ov0 >= 0 {
+        resp_apply_cors(resp, req.raw_hdrs[ov0..ov1], cfg.cors_origins[..]);
+    }
+    if req.trace_id.len > 0 {
+        resp_set_header(resp, "X-Trace-Id", req.trace_id[..]);
+    }
+
+    if req.method[..] == "OPTIONS" {
+        resp_empty(resp, 204);
+        if !write_response_fast(fd, resp, keep_alive, wire_buf) || !keep_alive { return 0; }
+        return 1;
+    }
+
+    Handler(req, resp);
+    if !resp.handled {
+        resp_json(resp, 404, "{\"error\":\"not_found\",\"message\":\"Route not found\"}");
+    }
+    if resp.streamed { return 0; }
+    if !write_response_fast(fd, resp, keep_alive, wire_buf) || !keep_alive { return 0; }
+    return 1;
 }
 
 // Handle a single HTTP/1.1 request on an already-readable socket using caller-owned reusable buffers.
