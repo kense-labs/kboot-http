@@ -126,5 +126,18 @@ fn main() {
     kboot_http::resp_security_headers(sec_resp);
     assert(sec_resp.headers.len == 4);
 
+    // Test RFC 9110 ETag / 304 Not Modified, 405 Allow, & Structured JSON Access Log
+    var rq_etag = kboot_http::Request { method: "GET", path: "/v1/items", trace_id: "trc_ga1", .. };
+    rq_etag.headers.push(kboot_http::HeaderKV { name: "If-None-Match", value: "\"v1-abc\"" });
+    var rs_etag = kboot_http::Response { .. };
+    assert(kboot_http::resp_etag_check(rq_etag, rs_etag, "\"v1-abc\""));
+    assert(rs_etag.status == 304);
+    var rs_405 = kboot_http::Response { .. };
+    kboot_http::resp_method_not_allowed(rs_405, "GET, HEAD");
+    assert(rs_405.status == 405);
+    var alog: u8[>..] = [];
+    kboot_http::format_access_log_json(rq_etag, rs_etag, 145, alog);
+    assert(find(alog, "\"status\":304") >= 0 && find(alog, "\"trace_id\":\"trc_ga1\"") >= 0);
+
     print("kboot_http tests passed");
 }

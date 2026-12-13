@@ -173,11 +173,27 @@ struct PureReactor {
     accept_defer: i32 = 0,
     worker_id: i32 = 0,
     pool: u64 = 0,
+    keepalive_timeout_ms: i64 = 30000,
     peer_cnt: i32 = 0,
     peers: i64[512] = [-1; 512],
+    peer_active_ms: i64[512] = [0; 512],
 }
 
 var g_reactors: PureReactor[64] = [PureReactor { .. }; 64];
+
+fn reactor_active_conns(rh: u64) -> i32 {
+    if rh == 0 || rh > 64 { return 0; }
+    let idx = (rh - 1) as i64;
+    return if g_reactors[idx].active { g_reactors[idx].peer_cnt } else { 0 };
+}
+
+fn reactor_set_keepalive_timeout(rh: u64, timeout_ms: i64) {
+    if rh == 0 || rh > 64 { return; }
+    let idx = (rh - 1) as i64;
+    if g_reactors[idx].active && timeout_ms > 0 {
+        g_reactors[idx].keepalive_timeout_ms = timeout_ms;
+    }
+}
 
 fn reactor_attach_core(fd: i32, shared_listen: bool, pool: u64, worker_id: i32, owns_listen: bool) -> u64 {
     if fd <= 0 { return 0; }
@@ -255,12 +271,15 @@ fn reactor_try_accept_idx(idx: i64) -> i32 {
     g_reactors[idx].accept_defer = 0;
     let max_acc: i32 = if shared { 1 } else { 32 };
     var acc: i32 = 0;
+    var now_ms: i64 = 0;
     while acc < max_acc && g_reactors[idx].peer_cnt < 512 {
         let p = net::accept(g_reactors[idx].listen_fd, 0);
         if p <= 0 { break; }
+        if now_ms == 0 { now_ms = clock_ns() / 1000000; }
         let _ = net::set_timeout(p, 5000, 5000);
         let pos = g_reactors[idx].peer_cnt;
         g_reactors[idx].peers[pos] = p;
+        g_reactors[idx].peer_active_ms[pos] = now_ms;
         g_reactors[idx].peer_cnt = pos + 1;
         if shared && g_reactors[idx].pool != 0 {
             let wid = g_reactors[idx].worker_id;
@@ -271,12 +290,39 @@ fn reactor_try_accept_idx(idx: i64) -> i32 {
     return acc;
 }
 
+fn reactor_evict_idle_idx(idx: i64, now_ms: i64) {
+    let ka_ms = g_reactors[idx].keepalive_timeout_ms;
+    if ka_ms <= 0 || g_reactors[idx].peer_cnt <= 0 { return; }
+    var i: i32 = 0;
+    while i < g_reactors[idx].peer_cnt {
+        let last = g_reactors[idx].peer_active_ms[i];
+        if last > 0 && now_ms - last > ka_ms {
+            let pfd = g_reactors[idx].peers[i];
+            let end = g_reactors[idx].peer_cnt - 1;
+            g_reactors[idx].peers[i] = g_reactors[idx].peers[end];
+            g_reactors[idx].peer_active_ms[i] = g_reactors[idx].peer_active_ms[end];
+            g_reactors[idx].peers[end] = -1;
+            g_reactors[idx].peer_active_ms[end] = 0;
+            g_reactors[idx].peer_cnt = end;
+            if g_reactors[idx].shared_listen && g_reactors[idx].pool != 0 {
+                let wid = g_reactors[idx].worker_id;
+                let _ = ffi::atomic_add_i64(g_reactors[idx].pool + ((wid + 1) * 64) as u64, -1);
+            }
+            if pfd > 0 { net::close(pfd); }
+            continue;
+        }
+        i += 1;
+    }
+}
+
 fn reactor_wait_raw(rh: u64, timeout_ms: i32, out_fds: i64[128]&, max_out: i32) -> i32 {
     if rh == 0 || rh > 64 || max_out <= 0 { return 0; }
     let idx = (rh - 1) as i64;
     if !g_reactors[idx].active { return 0; }
     let lim = if max_out < 128 { max_out } else { 128 };
-    let deadline_ns = if timeout_ms > 0 { clock_ns() + (timeout_ms as i64) * 1000000 } else { 0 };
+    let t_start_ns = clock_ns();
+    let deadline_ns = if timeout_ms > 0 { t_start_ns + (timeout_ms as i64) * 1000000 } else { 0 };
+    var idle_spins: i32 = 0;
 
     loop {
         let _ = reactor_try_accept_idx(idx);
@@ -289,6 +335,7 @@ fn reactor_wait_raw(rh: u64, timeout_ms: i32, out_fds: i64[128]&, max_out: i32) 
                 let pr = net::poll_read(pfd, 0);
                 if pr != 0 {
                     out_fds[ready_cnt] = pfd;
+                    g_reactors[idx].peer_active_ms[i] = t_start_ns / 1000000;
                     ready_cnt += 1;
                 }
             }
@@ -296,8 +343,12 @@ fn reactor_wait_raw(rh: u64, timeout_ms: i32, out_fds: i64[128]&, max_out: i32) 
         }
         if ready_cnt > 0 { return ready_cnt; }
         if timeout_ms <= 0 { return 0; }
-        let rem_ns = deadline_ns - clock_ns();
-        if rem_ns <= 0 { return 0; }
+        let now_ns = clock_ns();
+        let rem_ns = deadline_ns - now_ns;
+        if rem_ns <= 0 {
+            reactor_evict_idle_idx(idx, now_ns / 1000000);
+            return 0;
+        }
         if g_reactors[idx].peer_cnt == 0 {
             var wms = (rem_ns + 999999) / 1000000;
             if wms > 50 { wms = 50; }
@@ -305,6 +356,7 @@ fn reactor_wait_raw(rh: u64, timeout_ms: i32, out_fds: i64[128]&, max_out: i32) 
             if p > 0 {
                 let _ = net::set_timeout(p, 5000, 5000);
                 g_reactors[idx].peers[0] = p;
+                g_reactors[idx].peer_active_ms[0] = clock_ns() / 1000000;
                 g_reactors[idx].peer_cnt = 1;
                 if g_reactors[idx].shared_listen && g_reactors[idx].pool != 0 {
                     let wid = g_reactors[idx].worker_id;
@@ -315,8 +367,22 @@ fn reactor_wait_raw(rh: u64, timeout_ms: i32, out_fds: i64[128]&, max_out: i32) 
                     return 1;
                 }
             }
+        } else if g_reactors[idx].peer_cnt == 1 {
+            // Direct low-latency OS wait when 1 Keep-Alive peer is active (zero 1ms sleep penalty).
+            var wms = (rem_ns + 999999) / 1000000;
+            if wms > 10 { wms = 10; }
+            let p0 = g_reactors[idx].peers[0];
+            if net::poll_read(p0, wms as! i32) != 0 {
+                g_reactors[idx].peer_active_ms[0] = clock_ns() / 1000000;
+                out_fds[0] = p0;
+                return 1;
+            }
         } else {
-            sleep_ms(1);
+            idle_spins += 1;
+            if idle_spins > 16 {
+                reactor_evict_idle_idx(idx, now_ns / 1000000);
+                sleep_ms(1);
+            }
         }
     }
     return 0;
@@ -333,7 +399,9 @@ fn reactor_close_peer(rh: u64, fd: i64) {
                 if g_reactors[idx].peers[i] == fd {
                     let last = pcnt - 1;
                     g_reactors[idx].peers[i] = g_reactors[idx].peers[last];
+                    g_reactors[idx].peer_active_ms[i] = g_reactors[idx].peer_active_ms[last];
                     g_reactors[idx].peers[last] = -1;
+                    g_reactors[idx].peer_active_ms[last] = 0;
                     g_reactors[idx].peer_cnt = last;
                     if g_reactors[idx].shared_listen && g_reactors[idx].pool != 0 {
                         let wid = g_reactors[idx].worker_id;
@@ -536,45 +604,64 @@ fn http_parse_head_fast_raw(raw: const u8[:], out: i64[16]&) -> i32 {
 
         let k0 = raw[p] | 32;
         if k0 == 'c' || k0 == 'a' || k0 == 'o' || k0 == 't' || k0 == 'x' {
-            let line = raw[p..cr];
-            let colon = find(line, ":");
-            if colon > 0 {
-                let k = line[..colon];
-                var vs = p + colon + 1;
+            let llen = cr - p;
+            if k0 == 'c' {
+                if llen > 15 && raw[p + 14] == ':' && eq_fold(raw[p..p + 14], "content-length") {
+                    var vs = p + 15;
+                    while vs < cr && (raw[vs] == ' ' || raw[vs] == '\t') { vs += 1; }
+                    var ve = cr;
+                    while ve > vs && (raw[ve - 1] == ' ' || raw[ve - 1] == '\t') { ve -= 1; }
+                    // RFC 9112 §6.3: reject duplicate Content-Length
+                    if (flags & 1) != 0 || ve <= vs || ve - vs > 15 { return -1; }
+                    var v: i64 = 0;
+                    var qi = vs;
+                    while qi < ve {
+                        let ch = raw[qi];
+                        if ch < '0' || ch > '9' { return -1; }
+                        v = v * 10 + (ch - '0');
+                        qi += 1;
+                    }
+                    cl_val = v;
+                    flags |= 1;
+                } else if llen > 11 && raw[p + 10] == ':' && eq_fold(raw[p..p + 10], "connection") {
+                    var vs = p + 11;
+                    while vs < cr && (raw[vs] == ' ' || raw[vs] == '\t') { vs += 1; }
+                    var ve = cr;
+                    while ve > vs && (raw[ve - 1] == ' ' || raw[ve - 1] == '\t') { ve -= 1; }
+                    let val = raw[vs..ve];
+                    if val.len == 10 && eq_fold(val, "keep-alive") { flags |= 8; }
+                    else if val.len == 5 && eq_fold(val, "close") { flags |= 4; }
+                    else {
+                        if find_fold(val, "keep-alive") >= 0 { flags |= 8; }
+                        if find_fold(val, "close") >= 0 { flags |= 4; }
+                    }
+                }
+            } else if k0 == 'a' && llen > 14 && raw[p + 13] == ':' && eq_fold(raw[p..p + 13], "authorization") {
+                var vs = p + 14;
                 while vs < cr && (raw[vs] == ' ' || raw[vs] == '\t') { vs += 1; }
                 var ve = cr;
                 while ve > vs && (raw[ve - 1] == ' ' || raw[ve - 1] == '\t') { ve -= 1; }
-                let val = raw[vs..ve];
-                if k0 == 'c' {
-                    if eq_fold(k, "content-length") {
-                        // RFC 9112 §6.3: reject duplicate Content-Length
-                        if (flags & 1) != 0 || val.len == 0 || val.len > 15 { return -1; }
-                        var v: i64 = 0;
-                        for ch in val {
-                            if ch < '0' || ch > '9' { return -1; }
-                            v = v * 10 + (ch - '0');
-                        }
-                        cl_val = v;
-                        flags |= 1;
-                    } else if eq_fold(k, "connection") {
-                        if eq_fold(val, "keep-alive") || find_fold(val, "keep-alive") >= 0 { flags |= 8; }
-                        if eq_fold(val, "close") || find_fold(val, "close") >= 0 { flags |= 4; }
-                    }
-                } else if k0 == 'a' && eq_fold(k, "authorization") {
-                    auth_v0 = vs - hdrs_start;
-                    auth_v1 = ve - hdrs_start;
-                } else if k0 == 'o' && eq_fold(k, "origin") {
-                    orig_v0 = vs - hdrs_start;
-                    orig_v1 = ve - hdrs_start;
-                } else if k0 == 't' && eq_fold(k, "transfer-encoding") {
-                    if find_fold(val, "chunked") >= 0 { flags |= 2; }
-                } else if k0 == 'x' {
-                    if eq_fold(k, "x-trace-id") {
-                        trace_v0 = vs - hdrs_start;
-                        trace_v1 = ve - hdrs_start;
-                    } else if eq_fold(k, "x-forwarded-for") {
-                        flags |= 64;
-                    }
+                auth_v0 = vs - hdrs_start;
+                auth_v1 = ve - hdrs_start;
+            } else if k0 == 'o' && llen > 7 && raw[p + 6] == ':' && eq_fold(raw[p..p + 6], "origin") {
+                var vs = p + 7;
+                while vs < cr && (raw[vs] == ' ' || raw[vs] == '\t') { vs += 1; }
+                var ve = cr;
+                while ve > vs && (raw[ve - 1] == ' ' || raw[ve - 1] == '\t') { ve -= 1; }
+                orig_v0 = vs - hdrs_start;
+                orig_v1 = ve - hdrs_start;
+            } else if k0 == 't' && llen > 18 && raw[p + 17] == ':' && eq_fold(raw[p..p + 17], "transfer-encoding") {
+                if find_fold(raw[p + 18..cr], "chunked") >= 0 { flags |= 2; }
+            } else if k0 == 'x' {
+                if llen > 11 && raw[p + 10] == ':' && eq_fold(raw[p..p + 10], "x-trace-id") {
+                    var vs = p + 11;
+                    while vs < cr && (raw[vs] == ' ' || raw[vs] == '\t') { vs += 1; }
+                    var ve = cr;
+                    while ve > vs && (raw[ve - 1] == ' ' || raw[ve - 1] == '\t') { ve -= 1; }
+                    trace_v0 = vs - hdrs_start;
+                    trace_v1 = ve - hdrs_start;
+                } else if llen > 16 && raw[p + 15] == ':' && eq_fold(raw[p..p + 15], "x-forwarded-for") {
+                    flags |= 64;
                 }
             }
         }
@@ -1020,6 +1107,41 @@ fn resp_security_headers(resp: Response&) {
     resp_set_header(resp, "X-Frame-Options", "DENY");
     resp_set_header(resp, "Referrer-Policy", "strict-origin-when-cross-origin");
     resp_set_header(resp, "X-XSS-Protection", "0");
+}
+
+// RFC 9110 Conditional GET ETag check: returns true and writes 304 Not Modified if If-None-Match matches.
+fn resp_etag_check(req: const Request&, resp: Response&, etag: const u8[:]) -> bool {
+    resp_set_header(resp, "ETag", etag);
+    let inm = req_header(req, "If-None-Match");
+    if inm.len > 0 && (inm == etag || inm == "*") {
+        resp.status = 304;
+        resp.body.clear();
+        resp.handled = true;
+        return true;
+    }
+    return false;
+}
+
+// RFC 9110 405 Method Not Allowed with mandatory Allow header.
+fn resp_method_not_allowed(resp: Response&, allow_csv: const u8[:]) {
+    resp_set_header(resp, "Allow", allow_csv);
+    resp_json(resp, 405, "{\"error\":\"method_not_allowed\"}");
+}
+
+// Enterprise structured JSON HTTP access log formatter.
+fn format_access_log_json(req: const Request&, resp: const Response&, latency_us: i64, out: u8[>..]&) {
+    out.append("{\"method\":");
+    json::format_string(out, req.method[..]);
+    out.append(",\"path\":");
+    json::format_string(out, req.path[..]);
+    format(out, ",\"status\":", resp.status, ",\"bytes\":", resp.body.len, ",\"latency_us\":", latency_us);
+    out.append(",\"remote_ip\":");
+    json::format_string(out, req.remote_ip[..]);
+    if req.trace_id.len > 0 {
+        out.append(",\"trace_id\":");
+        json::format_string(out, req.trace_id[..]);
+    }
+    out.push('}');
 }
 
 fn resp_json(resp: Response&, status: i32, body: const u8[:]) {
