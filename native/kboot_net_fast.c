@@ -45,12 +45,28 @@ typedef struct {
 
 #define KBOOT_MAX_EVENTS 128
 
+/* Cache-line-aligned atomic least-connections balancer shared across worker threads or forked processes. */
+typedef struct {
+    _Alignas(64) _Atomic int32_t count;
+} KbootWorkerSlot;
+
+typedef struct {
+    KbootWorkerSlot conns[64];
+    int32_t nworkers;
+} KbootAcceptPool;
+
+static KbootAcceptPool *g_accept_pool = NULL;
+static int32_t g_worker_id = 0;
+
 typedef struct {
     int listen_fd;
     int ev_fd;
     int local_port;
     int shared_listen;
     int accept_defer;
+    int owns_listen_fd;
+    int32_t worker_id;
+    KbootAcceptPool *pool;
 } KbootReactor;
 
 static int set_nonblock_nodelay(int fd) {
@@ -108,7 +124,26 @@ int32_t kboot_listen_open(k_sl_u8 host, int32_t port, int32_t reuse_port) {
     return fd;
 }
 
-uint64_t kboot_reactor_attach(int32_t fd, int32_t shared_listen) {
+void kboot_listen_close(int32_t fd) {
+    if (fd >= 0) close(fd);
+}
+
+uint64_t kboot_pool_create(int32_t total_workers) {
+    if (total_workers < 1) total_workers = 1;
+    if (total_workers > 64) total_workers = 64;
+    KbootAcceptPool *p = NULL;
+    if (posix_memalign((void **)&p, 64, sizeof(KbootAcceptPool)) != 0 || !p) return 0;
+    memset(p, 0, sizeof(KbootAcceptPool));
+    p->nworkers = total_workers;
+    return (uint64_t)(uintptr_t)p;
+}
+
+void kboot_pool_free(uint64_t ph) {
+    if (ph) free((void *)(uintptr_t)ph);
+}
+
+static uint64_t reactor_attach_core(int32_t fd, int32_t shared_listen, KbootAcceptPool *pool,
+                                    int32_t worker_id, int owns_listen_fd) {
     if (fd < 0) return 0;
     signal(SIGPIPE, SIG_IGN);
 
@@ -149,7 +184,20 @@ uint64_t kboot_reactor_attach(int32_t fd, int32_t shared_listen) {
     r->ev_fd = ev_fd;
     r->local_port = bound_port;
     r->shared_listen = shared_listen ? 1 : 0;
+    r->owns_listen_fd = owns_listen_fd;
+    r->worker_id = (worker_id >= 0 && worker_id < 64) ? worker_id : 0;
+    r->pool = pool;
     return (uint64_t)(uintptr_t)r;
+}
+
+uint64_t kboot_reactor_attach(int32_t fd, int32_t shared_listen) {
+    return reactor_attach_core(fd, shared_listen, shared_listen ? g_accept_pool : NULL, g_worker_id, 1);
+}
+
+uint64_t kboot_reactor_attach_pool(int32_t fd, uint64_t pool_h, int32_t worker_id) {
+    KbootAcceptPool *pool = (KbootAcceptPool *)(uintptr_t)pool_h;
+    int shared = (pool && pool->nworkers > 1) ? 1 : 0;
+    return reactor_attach_core(fd, shared, pool, worker_id, 0);
 }
 
 uint64_t kboot_reactor_open(k_sl_u8 host, int32_t port, int32_t reuse_port) {
@@ -165,22 +213,14 @@ int32_t kboot_reactor_local_port(uint64_t rh) {
     return ((KbootReactor *)(uintptr_t)rh)->local_port;
 }
 
-/* Shared-memory atomic least-connections balancer across forked workers sharing listen_fd. */
-typedef struct {
-    _Atomic int32_t conns[64];
-    int32_t nworkers;
-} KbootAcceptPool;
-
-static KbootAcceptPool *g_accept_pool = NULL;
-static int32_t g_worker_id = 0;
-
-static int worker_should_accept(void) {
-    if (!g_accept_pool || g_accept_pool->nworkers <= 1) return 1;
-    int32_t mine = atomic_load_explicit(&g_accept_pool->conns[g_worker_id], memory_order_relaxed);
+static int worker_should_accept(const KbootReactor *r) {
+    KbootAcceptPool *pool = r->pool;
+    if (!pool || pool->nworkers <= 1) return 1;
+    int32_t mine = atomic_load_explicit(&pool->conns[r->worker_id].count, memory_order_relaxed);
     int32_t min_c = mine;
-    int32_t nw = g_accept_pool->nworkers;
+    int32_t nw = pool->nworkers;
     for (int32_t i = 0; i < nw; i++) {
-        int32_t c = atomic_load_explicit(&g_accept_pool->conns[i], memory_order_relaxed);
+        int32_t c = atomic_load_explicit(&pool->conns[i].count, memory_order_relaxed);
         if (c < min_c) min_c = c;
     }
     return mine <= min_c;
@@ -223,12 +263,10 @@ int32_t kboot_reactor_wait(uint64_t rh, int32_t timeout_ms, int64_t *out_fds, in
     for (int i = 0; i < n; i++) {
         int fd = (int)events[i].ident;
         if (fd == r->listen_fd) {
-            if (r->shared_listen && !worker_should_accept()) {
+            if (r->shared_listen && !worker_should_accept(r)) {
                 if (r->accept_defer < 2) {
                     r->accept_defer++;
-                    /* If we have ready peers in this batch, serve them immediately without sleeping.
-                     * Only pause briefly if listen_fd was the sole event so less-loaded workers accept first. */
-                    if (n == 1) usleep(150);
+                    if (n == 1) usleep(100);
                     continue;
                 }
             }
@@ -240,8 +278,8 @@ int32_t kboot_reactor_wait(uint64_t rh, int32_t timeout_ms, int64_t *out_fds, in
                 if (p < 0) break;
                 set_nonblock_nodelay(p);
                 reactor_register_peer(r, p);
-                if (r->shared_listen && g_accept_pool) {
-                    atomic_fetch_add_explicit(&g_accept_pool->conns[g_worker_id], 1, memory_order_relaxed);
+                if (r->shared_listen && r->pool) {
+                    atomic_fetch_add_explicit(&r->pool->conns[r->worker_id].count, 1, memory_order_relaxed);
                 }
                 accepted = 1;
             }
@@ -261,12 +299,10 @@ int32_t kboot_reactor_wait(uint64_t rh, int32_t timeout_ms, int64_t *out_fds, in
     for (int i = 0; i < n; i++) {
         int fd = events[i].data.fd;
         if (fd == r->listen_fd) {
-            if (r->shared_listen && !worker_should_accept()) {
+            if (r->shared_listen && !worker_should_accept(r)) {
                 if (r->accept_defer < 2) {
                     r->accept_defer++;
-                    /* If we have ready peers in this batch, serve them immediately without sleeping.
-                     * Only pause briefly if listen_fd was the sole event so less-loaded workers accept first. */
-                    if (n == 1) usleep(150);
+                    if (n == 1) usleep(100);
                     continue;
                 }
             }
@@ -278,8 +314,8 @@ int32_t kboot_reactor_wait(uint64_t rh, int32_t timeout_ms, int64_t *out_fds, in
                 if (p < 0) break;
                 set_nonblock_nodelay(p);
                 reactor_register_peer(r, p);
-                if (r->shared_listen && g_accept_pool) {
-                    atomic_fetch_add_explicit(&g_accept_pool->conns[g_worker_id], 1, memory_order_relaxed);
+                if (r->shared_listen && r->pool) {
+                    atomic_fetch_add_explicit(&r->pool->conns[r->worker_id].count, 1, memory_order_relaxed);
                 }
                 accepted = 1;
             }
@@ -297,8 +333,11 @@ int32_t kboot_reactor_wait(uint64_t rh, int32_t timeout_ms, int64_t *out_fds, in
 void kboot_reactor_close_peer(uint64_t rh, int64_t fd) {
     if (fd > 0) {
         close((int)fd);
-        if (rh && ((KbootReactor *)(uintptr_t)rh)->shared_listen && g_accept_pool) {
-            atomic_fetch_sub_explicit(&g_accept_pool->conns[g_worker_id], 1, memory_order_relaxed);
+        if (rh) {
+            KbootReactor *r = (KbootReactor *)(uintptr_t)rh;
+            if (r->shared_listen && r->pool) {
+                atomic_fetch_sub_explicit(&r->pool->conns[r->worker_id].count, 1, memory_order_relaxed);
+            }
         }
     }
 }
@@ -307,7 +346,7 @@ void kboot_reactor_close(uint64_t rh) {
     if (!rh) return;
     KbootReactor *r = (KbootReactor *)(uintptr_t)rh;
     if (r->ev_fd >= 0) close(r->ev_fd);
-    if (r->listen_fd >= 0) close(r->listen_fd);
+    if (r->owns_listen_fd && r->listen_fd >= 0) close(r->listen_fd);
     free(r);
 }
 

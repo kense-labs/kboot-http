@@ -113,9 +113,13 @@ struct ParamKV {
     value: u8[..255] = "",
 }
 
-// Native kqueue/epoll HTTP/1.1 Reactor + TCP_NODELAY + Shared-Listener Multi-Process bindings (kboot_http.build)
+// Native kqueue/epoll HTTP/1.1 Reactor + TCP_NODELAY + Shared-Listener Multi-Thread/Multi-Process bindings (kboot_http.build)
 extern fn listen_open_raw(host: const u8[:], port: i32, reuse_port: i32) -> i32 = "kboot_listen_open";
+extern fn listen_close_raw(fd: i32) = "kboot_listen_close";
+extern fn pool_create_raw(total_workers: i32) -> u64 = "kboot_pool_create";
+extern fn pool_free_raw(pool: u64) = "kboot_pool_free";
 extern fn reactor_attach_raw(listen_fd: i32, shared_listen: i32) -> u64 = "kboot_reactor_attach";
+extern fn reactor_attach_pool_raw(listen_fd: i32, pool: u64, worker_id: i32) -> u64 = "kboot_reactor_attach_pool";
 extern fn reactor_open_raw(host: const u8[:], port: i32, reuse_port: i32) -> u64 = "kboot_reactor_open";
 extern fn reactor_local_port(r: u64) -> i32 = "kboot_reactor_local_port";
 extern fn reactor_wait_raw(r: u64, timeout_ms: i32, out_fds: i64[128]&, max_out: i32) -> i32 = "kboot_reactor_wait";
@@ -194,7 +198,9 @@ fn req_reset(req: Request&) {
 
 fn resp_reset(resp: Response&) {
     resp.status = 200;
-    resp.content_type = "application/json; charset=utf-8";
+    if resp.content_type.len != 31 || resp.content_type[0] != 'a' || resp.content_type[..] != "application/json; charset=utf-8" {
+        resp.content_type = "application/json; charset=utf-8";
+    }
     resp.streamed = false;
     resp.handled = false;
     if resp.headers.len > 0 { resp.headers.clear(); }
@@ -1294,7 +1300,9 @@ fn read_request_fast_cursor(fd: i64, max_body: i64, raw: u8[>..]&, raw_pos: i64&
     let target = raw[target_start..target_end];
     let ver = raw[ver_start..ver_end];
     req.method = if meth.len <= 15 { meth } else { meth[..15] };
-    req.http_version = if ver.len <= 15 { ver } else { ver[..15] };
+    if !is_http11 || req.http_version.len != 8 || req.http_version[7] != '1' {
+        req.http_version = if ver.len <= 15 { ver } else { ver[..15] };
+    }
 
     let raw_path = if qm_off >= 0 { target[..qm_off] } else { target };
     if !has_pct {
