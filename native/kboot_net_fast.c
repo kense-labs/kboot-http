@@ -1,10 +1,27 @@
-/* Native kqueue (macOS/BSD) / epoll (Linux) HTTP Reactor + TCP_NODELAY + SO_REUSEPORT for kboot_http.
- * - O(ready) event demultiplexing (1 syscall returns up to 64 ready connections)
- * - Automatic TCP_NODELAY + O_NONBLOCK + SO_NOSIGPIPE on every accepted peer
- * - Optional SO_REUSEPORT multi-process scaling on the exact same port
+/* Native kqueue (macOS/BSD) / epoll (Linux) / WSAPoll (Windows) HTTP Reactor + TCP_NODELAY + SO_REUSEPORT for kboot_http.
+ * - O(ready) event demultiplexing (1 syscall returns up to 128 ready connections)
+ * - Automatic TCP_NODELAY + non-blocking + SIGPIPE suppression on every accepted peer
+ * - Optional SO_REUSEPORT / shared-listener least-connections worker scaling
  * - Direct non-blocking recv/send with zero intermediate socket-table overhead
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "klang.h"
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#pragma comment(lib, "ws2_32.lib")
+#define KBOOT_USE_WSAPOLL 1
+#else
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -15,19 +32,12 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <sys/mman.h>
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#define KBOOT_NET_NEON 1
-#else
-#define KBOOT_NET_NEON 0
+#ifndef MAP_ANON
+#define MAP_ANON MAP_ANONYMOUS
 #endif
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
 #include <sys/event.h>
 #define KBOOT_USE_KQUEUE 1
@@ -36,6 +46,41 @@
 #define KBOOT_USE_EPOLL 1
 #else
 #define KBOOT_USE_POLL 1
+#endif
+#endif
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#define KBOOT_NET_NEON 1
+#define KBOOT_NET_SSE2 0
+#elif defined(__SSE2__) || defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+#define KBOOT_NET_NEON 0
+#define KBOOT_NET_SSE2 1
+#else
+#define KBOOT_NET_NEON 0
+#define KBOOT_NET_SSE2 0
+#endif
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#define KBOOT_NET_ALIGN64 __declspec(align(64))
+#define KBOOT_NET_TLS __declspec(thread)
+static inline int kboot_ctz32(uint32_t x) {
+    unsigned long idx = 0;
+    _BitScanForward(&idx, x);
+    return (int)idx;
+}
+static inline int kboot_ctz64(uint64_t x) {
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, x);
+    return (int)idx;
+}
+#else
+#define KBOOT_NET_ALIGN64 _Alignas(64)
+#define KBOOT_NET_TLS _Thread_local
+static inline int kboot_ctz32(uint32_t x) { return __builtin_ctz(x); }
+static inline int kboot_ctz64(uint64_t x) { return __builtin_ctzll(x); }
 #endif
 
 typedef struct {
@@ -47,7 +92,11 @@ typedef struct {
 
 /* Cache-line-aligned atomic least-connections balancer shared across worker threads or forked processes. */
 typedef struct {
-    _Alignas(64) _Atomic int32_t count;
+#if defined(_WIN32)
+    KBOOT_NET_ALIGN64 volatile LONG count;
+#else
+    KBOOT_NET_ALIGN64 _Atomic int32_t count;
+#endif
 } KbootWorkerSlot;
 
 typedef struct {
@@ -55,8 +104,45 @@ typedef struct {
     int32_t nworkers;
 } KbootAcceptPool;
 
+static inline int32_t slot_load(KbootWorkerSlot *s) {
+#if defined(_WIN32)
+    return (int32_t)InterlockedCompareExchange(&s->count, 0, 0);
+#else
+    return atomic_load_explicit(&s->count, memory_order_relaxed);
+#endif
+}
+static inline void slot_inc(KbootWorkerSlot *s) {
+#if defined(_WIN32)
+    InterlockedIncrement(&s->count);
+#else
+    atomic_fetch_add_explicit(&s->count, 1, memory_order_relaxed);
+#endif
+}
+static inline void slot_dec(KbootWorkerSlot *s) {
+#if defined(_WIN32)
+    InterlockedDecrement(&s->count);
+#else
+    atomic_fetch_sub_explicit(&s->count, 1, memory_order_relaxed);
+#endif
+}
+
 static KbootAcceptPool *g_accept_pool = NULL;
 static int32_t g_worker_id = 0;
+
+#if defined(_WIN32)
+static volatile LONG g_wsa_inited = 0;
+static void ensure_wsa(void) {
+    if (InterlockedCompareExchange(&g_wsa_inited, 1, 0) == 0) {
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+        InterlockedExchange(&g_wsa_inited, 2);
+    } else {
+        while (InterlockedCompareExchange(&g_wsa_inited, 2, 2) != 2) {
+            SwitchToThread();
+        }
+    }
+}
+#endif
 
 typedef struct {
     int listen_fd;
@@ -67,9 +153,20 @@ typedef struct {
     int owns_listen_fd;
     int32_t worker_id;
     KbootAcceptPool *pool;
+#if defined(KBOOT_USE_WSAPOLL)
+    WSAPOLLFD *pfds;
+    int32_t pfd_cnt;
+    int32_t pfd_cap;
+#endif
 } KbootReactor;
 
 static int set_nonblock_nodelay(int fd) {
+#if defined(_WIN32)
+    u_long mode = 1;
+    ioctlsocket((SOCKET)fd, FIONBIO, &mode);
+    int one = 1;
+    setsockopt((SOCKET)fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
+#else
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     int one = 1;
@@ -77,10 +174,21 @@ static int set_nonblock_nodelay(int fd) {
 #ifdef SO_NOSIGPIPE
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
+#endif
     return 0;
 }
 
 int32_t kboot_listen_open(k_sl_u8 host, int32_t port, int32_t reuse_port) {
+#if defined(_WIN32)
+    ensure_wsa();
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return -1;
+    int fd = (int)(intptr_t)s;
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+    (void)reuse_port;
+    set_nonblock_nodelay(fd);
+#else
     signal(SIGPIPE, SIG_IGN);
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -95,6 +203,7 @@ int32_t kboot_listen_open(k_sl_u8 host, int32_t port, int32_t reuse_port) {
     (void)reuse_port;
 #endif
     set_nonblock_nodelay(fd);
+#endif
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -113,6 +222,16 @@ int32_t kboot_listen_open(k_sl_u8 host, int32_t port, int32_t reuse_port) {
         addr.sin_addr.s_addr = htonl(INADDR_ANY);
     }
 
+#if defined(_WIN32)
+    if (bind((SOCKET)fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        closesocket((SOCKET)fd);
+        return -1;
+    }
+    if (listen((SOCKET)fd, 4096) != 0) {
+        closesocket((SOCKET)fd);
+        return -1;
+    }
+#else
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         close(fd);
         return -1;
@@ -121,38 +240,62 @@ int32_t kboot_listen_open(k_sl_u8 host, int32_t port, int32_t reuse_port) {
         close(fd);
         return -1;
     }
+#endif
     return fd;
 }
 
 void kboot_listen_close(int32_t fd) {
+#if defined(_WIN32)
+    if (fd >= 0) closesocket((SOCKET)fd);
+#else
     if (fd >= 0) close(fd);
+#endif
 }
 
 uint64_t kboot_pool_create(int32_t total_workers) {
     if (total_workers < 1) total_workers = 1;
     if (total_workers > 64) total_workers = 64;
     KbootAcceptPool *p = NULL;
+#if defined(_WIN32)
+    p = (KbootAcceptPool *)_aligned_malloc(sizeof(KbootAcceptPool), 64);
+    if (!p) return 0;
+#else
     if (posix_memalign((void **)&p, 64, sizeof(KbootAcceptPool)) != 0 || !p) return 0;
+#endif
     memset(p, 0, sizeof(KbootAcceptPool));
     p->nworkers = total_workers;
     return (uint64_t)(uintptr_t)p;
 }
 
 void kboot_pool_free(uint64_t ph) {
+#if defined(_WIN32)
+    if (ph) _aligned_free((void *)(uintptr_t)ph);
+#else
     if (ph) free((void *)(uintptr_t)ph);
+#endif
 }
 
 static uint64_t reactor_attach_core(int32_t fd, int32_t shared_listen, KbootAcceptPool *pool,
                                     int32_t worker_id, int owns_listen_fd) {
     if (fd < 0) return 0;
+#if defined(_WIN32)
+    ensure_wsa();
+#else
     signal(SIGPIPE, SIG_IGN);
+#endif
 
     struct sockaddr_in bound;
     socklen_t blen = sizeof(bound);
     int bound_port = 0;
+#if defined(_WIN32)
+    if (getsockname((SOCKET)fd, (struct sockaddr *)&bound, &blen) == 0) {
+        bound_port = (int)ntohs(bound.sin_port);
+    }
+#else
     if (getsockname(fd, (struct sockaddr *)&bound, &blen) == 0) {
         bound_port = (int)ntohs(bound.sin_port);
     }
+#endif
 
     int ev_fd = -1;
 #if defined(KBOOT_USE_KQUEUE)
@@ -177,7 +320,9 @@ static uint64_t reactor_attach_core(int32_t fd, int32_t shared_listen, KbootAcce
 
     KbootReactor *r = (KbootReactor *)calloc(1, sizeof(KbootReactor));
     if (!r) {
+#if !defined(_WIN32)
         if (ev_fd >= 0) close(ev_fd);
+#endif
         return 0;
     }
     r->listen_fd = fd;
@@ -187,6 +332,15 @@ static uint64_t reactor_attach_core(int32_t fd, int32_t shared_listen, KbootAcce
     r->owns_listen_fd = owns_listen_fd;
     r->worker_id = (worker_id >= 0 && worker_id < 64) ? worker_id : 0;
     r->pool = pool;
+#if defined(KBOOT_USE_WSAPOLL)
+    r->pfd_cap = 256;
+    r->pfds = (WSAPOLLFD *)calloc((size_t)r->pfd_cap, sizeof(WSAPOLLFD));
+    if (!r->pfds) { free(r); return 0; }
+    r->pfds[0].fd = (SOCKET)fd;
+    r->pfds[0].events = POLLRDNORM;
+    r->pfds[0].revents = 0;
+    r->pfd_cnt = 1;
+#endif
     return (uint64_t)(uintptr_t)r;
 }
 
@@ -204,7 +358,7 @@ uint64_t kboot_reactor_open(k_sl_u8 host, int32_t port, int32_t reuse_port) {
     int fd = kboot_listen_open(host, port, reuse_port);
     if (fd < 0) return 0;
     uint64_t r = kboot_reactor_attach(fd, 0);
-    if (!r) close(fd);
+    if (!r) kboot_listen_close(fd);
     return r;
 }
 
@@ -216,11 +370,11 @@ int32_t kboot_reactor_local_port(uint64_t rh) {
 static int worker_should_accept(const KbootReactor *r) {
     KbootAcceptPool *pool = r->pool;
     if (!pool || pool->nworkers <= 1) return 1;
-    int32_t mine = atomic_load_explicit(&pool->conns[r->worker_id].count, memory_order_relaxed);
+    int32_t mine = slot_load(&pool->conns[r->worker_id]);
     int32_t min_c = mine;
     int32_t nw = pool->nworkers;
     for (int32_t i = 0; i < nw; i++) {
-        int32_t c = atomic_load_explicit(&pool->conns[i].count, memory_order_relaxed);
+        int32_t c = slot_load(&pool->conns[i]);
         if (c < min_c) min_c = c;
     }
     return mine <= min_c;
@@ -237,6 +391,18 @@ static void reactor_register_peer(KbootReactor *r, int pfd) {
     ev.events = EPOLLIN | EPOLLRDHUP;
     ev.data.fd = pfd;
     epoll_ctl(r->ev_fd, EPOLL_CTL_ADD, pfd, &ev);
+#elif defined(KBOOT_USE_WSAPOLL)
+    if (r->pfd_cnt >= r->pfd_cap) {
+        int32_t ncap = r->pfd_cap ? r->pfd_cap * 2 : 256;
+        WSAPOLLFD *np = (WSAPOLLFD *)realloc(r->pfds, (size_t)ncap * sizeof(WSAPOLLFD));
+        if (!np) return;
+        r->pfds = np;
+        r->pfd_cap = ncap;
+    }
+    r->pfds[r->pfd_cnt].fd = (SOCKET)pfd;
+    r->pfds[r->pfd_cnt].events = POLLRDNORM;
+    r->pfds[r->pfd_cnt].revents = 0;
+    r->pfd_cnt++;
 #else
     (void)r; (void)pfd;
 #endif
@@ -278,9 +444,7 @@ int32_t kboot_reactor_wait(uint64_t rh, int32_t timeout_ms, int64_t *out_fds, in
                 if (p < 0) break;
                 set_nonblock_nodelay(p);
                 reactor_register_peer(r, p);
-                if (r->shared_listen && r->pool) {
-                    atomic_fetch_add_explicit(&r->pool->conns[r->worker_id].count, 1, memory_order_relaxed);
-                }
+                if (r->shared_listen && r->pool) slot_inc(&r->pool->conns[r->worker_id]);
                 accepted = 1;
             }
             if (accepted && r->shared_listen) sched_yield();
@@ -314,9 +478,7 @@ int32_t kboot_reactor_wait(uint64_t rh, int32_t timeout_ms, int64_t *out_fds, in
                 if (p < 0) break;
                 set_nonblock_nodelay(p);
                 reactor_register_peer(r, p);
-                if (r->shared_listen && r->pool) {
-                    atomic_fetch_add_explicit(&r->pool->conns[r->worker_id].count, 1, memory_order_relaxed);
-                }
+                if (r->shared_listen && r->pool) slot_inc(&r->pool->conns[r->worker_id]);
                 accepted = 1;
             }
             if (accepted && r->shared_listen) sched_yield();
@@ -326,36 +488,108 @@ int32_t kboot_reactor_wait(uint64_t rh, int32_t timeout_ms, int64_t *out_fds, in
             }
         }
     }
+#elif defined(KBOOT_USE_WSAPOLL)
+    int n = WSAPoll(r->pfds, (ULONG)r->pfd_cnt, timeout_ms);
+    if (n <= 0) return 0;
+    int32_t snap_cnt = r->pfd_cnt;
+    if (snap_cnt > 0 && (r->pfds[0].revents & POLLRDNORM)) {
+        if (r->shared_listen && !worker_should_accept(r)) {
+            if (r->accept_defer < 2) {
+                r->accept_defer++;
+                if (n == 1) SwitchToThread();
+            } else {
+                r->accept_defer = 0;
+                SOCKET ps = accept((SOCKET)r->listen_fd, NULL, NULL);
+                if (ps != INVALID_SOCKET) {
+                    int p = (int)(intptr_t)ps;
+                    set_nonblock_nodelay(p);
+                    reactor_register_peer(r, p);
+                    if (r->shared_listen && r->pool) slot_inc(&r->pool->conns[r->worker_id]);
+                    SwitchToThread();
+                }
+            }
+        } else {
+            r->accept_defer = 0;
+            int max_acc = r->shared_listen ? 1 : 64;
+            int accepted = 0;
+            for (int ac = 0; ac < max_acc; ac++) {
+                SOCKET ps = accept((SOCKET)r->listen_fd, NULL, NULL);
+                if (ps == INVALID_SOCKET) break;
+                int p = (int)(intptr_t)ps;
+                set_nonblock_nodelay(p);
+                reactor_register_peer(r, p);
+                if (r->shared_listen && r->pool) slot_inc(&r->pool->conns[r->worker_id]);
+                accepted = 1;
+            }
+            if (accepted && r->shared_listen) SwitchToThread();
+        }
+    }
+    for (int32_t i = 1; i < snap_cnt && ready_cnt < max_out; i++) {
+        if (r->pfds[i].revents & (POLLRDNORM | POLLHUP | POLLERR | POLLNVAL)) {
+            out_fds[ready_cnt++] = (int64_t)(intptr_t)r->pfds[i].fd;
+        }
+    }
 #endif
     return ready_cnt;
 }
 
 void kboot_reactor_close_peer(uint64_t rh, int64_t fd) {
     if (fd > 0) {
+#if defined(_WIN32)
+        if (rh) {
+            KbootReactor *r = (KbootReactor *)(uintptr_t)rh;
+            for (int32_t i = 1; i < r->pfd_cnt; i++) {
+                if ((int64_t)(intptr_t)r->pfds[i].fd == fd) {
+                    r->pfds[i] = r->pfds[--r->pfd_cnt];
+                    break;
+                }
+            }
+            if (r->shared_listen && r->pool) slot_dec(&r->pool->conns[r->worker_id]);
+        }
+        closesocket((SOCKET)fd);
+#else
         close((int)fd);
         if (rh) {
             KbootReactor *r = (KbootReactor *)(uintptr_t)rh;
-            if (r->shared_listen && r->pool) {
-                atomic_fetch_sub_explicit(&r->pool->conns[r->worker_id].count, 1, memory_order_relaxed);
-            }
+            if (r->shared_listen && r->pool) slot_dec(&r->pool->conns[r->worker_id]);
         }
+#endif
     }
 }
 
 void kboot_reactor_close(uint64_t rh) {
     if (!rh) return;
     KbootReactor *r = (KbootReactor *)(uintptr_t)rh;
+#if defined(_WIN32)
+    for (int32_t i = 1; i < r->pfd_cnt; i++) {
+        closesocket(r->pfds[i].fd);
+    }
+    free(r->pfds);
+    if (r->owns_listen_fd && r->listen_fd >= 0) closesocket((SOCKET)r->listen_fd);
+#else
     if (r->ev_fd >= 0) close(r->ev_fd);
     if (r->owns_listen_fd && r->listen_fd >= 0) close(r->listen_fd);
+#endif
     free(r);
 }
 
 /* Direct non-blocking recv into K builder: >0 bytes read, 0 EOF, -2 EAGAIN, -1 error.
- * Uses _Thread_local scratch buffer to avoid 16KB __chkstk_darwin stack probes & stack canary on every recv(). */
+ * Uses TLS scratch buffer to avoid 16KB stack probes & stack canary on every recv(). */
 int64_t kboot_fast_recv(int64_t fd, k_rref out, int64_t max_bytes) {
     if (fd <= 0 || max_bytes <= 0) return -1;
-    static _Thread_local uint8_t buf[16384];
+    static KBOOT_NET_TLS uint8_t buf[16384];
     size_t want = max_bytes < (int64_t)sizeof(buf) ? (size_t)max_bytes : sizeof(buf);
+#if defined(_WIN32)
+    int n = recv((SOCKET)fd, (char *)buf, (int)want, 0);
+    if (n > 0) {
+        k_bld_append(out, buf, (int64_t)n);
+        return (int64_t)n;
+    }
+    if (n == 0) return 0;
+    int err = WSAGetLastError();
+    if (err == WSAEWOULDBLOCK) return -2;
+    return -1;
+#else
     ssize_t n;
     do {
         n = recv((int)fd, buf, want, 0);
@@ -367,6 +601,7 @@ int64_t kboot_fast_recv(int64_t fd, k_rref out, int64_t max_bytes) {
     if (n == 0) return 0;
     if (errno == EAGAIN || errno == EWOULDBLOCK) return -2;
     return -1;
+#endif
 }
 
 /* Direct coalesced send loop (handles partial writes / EAGAIN cleanly). Returns 1 on success, 0 on error. */
@@ -375,6 +610,28 @@ int32_t kboot_fast_send(int64_t fd, k_sl_u8 data) {
     if (!data.data || data.len <= 0) return 1;
     const uint8_t *p = data.data;
     size_t rem = (size_t)data.len;
+#if defined(_WIN32)
+    while (rem > 0) {
+        int chunk = rem > 0x7fffffffU ? 0x7fffffff : (int)rem;
+        int n = send((SOCKET)fd, (const char *)p, chunk, 0);
+        if (n > 0) {
+            p += (size_t)n;
+            rem -= (size_t)n;
+            continue;
+        }
+        int err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK) {
+            WSAPOLLFD pfd;
+            pfd.fd = (SOCKET)fd;
+            pfd.events = POLLWRNORM;
+            pfd.revents = 0;
+            if (WSAPoll(&pfd, 1, 2000) <= 0) return 0;
+            continue;
+        }
+        return 0;
+    }
+    return 1;
+#else
     int flags = 0;
 #ifdef MSG_NOSIGNAL
     flags = MSG_NOSIGNAL;
@@ -398,10 +655,18 @@ int32_t kboot_fast_send(int64_t fd, k_sl_u8 data) {
         return 0;
     }
     return 1;
+#endif
 }
 
-/* Fork (n - 1) child worker processes sharing the same SO_REUSEPORT listener port.
- * Returns: 0 in child workers, >0 (number of children spawned) in parent, -1 on error. */
+/* Fork (n - 1) child worker processes sharing the same SO_REUSEPORT listener port (POSIX only).
+ * Returns: 0 in child workers, >0 (number of children spawned) in parent, -1 on error / Windows. */
+#if defined(_WIN32)
+int32_t kboot_fork_workers(int32_t total_workers) {
+    (void)total_workers;
+    return -1;
+}
+void kboot_stop_forked_workers(void) {}
+#else
 static pid_t g_kboot_children[64];
 static int g_kboot_child_count = 0;
 
@@ -449,6 +714,7 @@ void kboot_stop_forked_workers(void) {
         g_accept_pool = NULL;
     }
 }
+#endif
 
 static inline uint64_t swar_has_byte(uint64_t x, uint8_t b) {
     uint64_t v = x ^ (0x0101010101010101ULL * (uint64_t)b);
@@ -483,8 +749,8 @@ int32_t kboot_match_route_fast(k_sl_u8 pattern, k_sl_u8 actual,
                 continue;
             }
             if (spec == 0) return -1;
-            int spos = __builtin_ctzll(spec) >> 3;
-            if (diff != 0 && (__builtin_ctzll(diff) >> 3) < spos) return -1;
+            int spos = kboot_ctz64(spec) >> 3;
+            if (diff != 0 && (kboot_ctz64(diff) >> 3) < spos) return -1;
             pp += spos; ap += spos;
             break;
         }
@@ -560,8 +826,8 @@ int32_t kboot_fast_send_200_json(int64_t fd, k_sl_u8 body, int32_t keep_alive) {
     size_t plen = keep_alive ? (sizeof(P_KA) - 1) : (sizeof(P_CL) - 1);
     size_t blen = body.len > 0 ? (size_t)body.len : 0;
 
-    /* _Thread_local 16KB scratch avoids __chkstk_darwin stack probes AND coalesces 100-row JSON in 1 send()! */
-    static _Thread_local char stack[16384];
+    /* TLS 16KB scratch avoids stack probes AND coalesces 100-row JSON in 1 send()! */
+    static KBOOT_NET_TLS char stack[16384];
     memcpy(stack, pref, plen);
     size_t pos = plen;
     if (blen == 0) {
@@ -625,7 +891,15 @@ static inline const uint8_t *find_cr_fast(const uint8_t *p, const uint8_t *end) 
         uint8x16_t v = vld1q_u8(p);
         uint8x16_t eq = vceqq_u8(v, vcr);
         uint64_t m = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)), 0);
-        if (m != 0) return p + (__builtin_ctzll(m) >> 2);
+        if (m != 0) return p + (kboot_ctz64(m) >> 2);
+        p += 16;
+    }
+#elif KBOOT_NET_SSE2
+    const __m128i vcr = _mm_set1_epi8('\r');
+    while (p + 16 <= end) {
+        __m128i v = _mm_loadu_si128((const __m128i *)p);
+        int m = _mm_movemask_epi8(_mm_cmpeq_epi8(v, vcr));
+        if (m != 0) return p + kboot_ctz32((uint32_t)m);
         p += 16;
     }
 #endif
@@ -813,14 +1087,20 @@ int32_t kboot_http_parse_head_fast(k_sl_u8 raw, int64_t *out) {
  * Returns: 1 = head parsed, 3 = partial (bytes appended, need more), 2 = EAGAIN, 0 = EOF, -1 = error. */
 int32_t kboot_recv_and_parse_head(int64_t fd, k_rref raw_out, int64_t max_bytes, int64_t *pinfo) {
     if (fd <= 0 || max_bytes <= 0 || !pinfo) return -1;
-    static _Thread_local uint8_t buf[16384];
+    static KBOOT_NET_TLS uint8_t buf[16384];
     size_t want = max_bytes < (int64_t)sizeof(buf) ? (size_t)max_bytes : sizeof(buf);
+#if defined(_WIN32)
+    int n = recv((SOCKET)fd, (char *)buf, (int)want, 0);
+    if (n == 0) return 0;
+    if (n < 0) return (WSAGetLastError() == WSAEWOULDBLOCK) ? 2 : -1;
+#else
     ssize_t n;
     do {
         n = recv((int)fd, buf, want, 0);
     } while (n < 0 && errno == EINTR);
     if (n == 0) return 0;
     if (n < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) ? 2 : -1;
+#endif
     k_bld_append(raw_out, buf, (int64_t)n);
     if (n < 4) return 3;
     k_sl_u8 sl = { buf, (int64_t)n };
