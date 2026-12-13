@@ -1,10 +1,11 @@
-// KBoot HTTP — Native TCP HTTP/1.1 Server & Client, Compile-Time Route Decorators,
-// Parameterized Route Matching (:param / {param} / *wildcard), Middleware, CORS, and SSE.
+// KBoot HTTP — 100% Pure-K Native TCP HTTP/1.1 Server & Client, Compile-Time Route Decorators,
+// Parameterized Segment-Trie Router (:param / {param} / *wildcard), Middleware, CORS, Rate Limit, and SSE.
 
 namespace kboot_http;
 
 import std;
 import os;
+import ffi;
 import net;
 import json;
 import kboot_ddd;
@@ -113,34 +114,713 @@ struct ParamKV {
     value: u8[..255] = "",
 }
 
-// Native kqueue/epoll HTTP/1.1 Reactor + TCP_NODELAY + Shared-Listener Multi-Thread/Multi-Process bindings (kboot_http.build)
-extern fn listen_open_raw(host: const u8[:], port: i32, reuse_port: i32) -> i32 = "kboot_listen_open";
-extern fn listen_close_raw(fd: i32) = "kboot_listen_close";
-extern fn pool_create_raw(total_workers: i32) -> u64 = "kboot_pool_create";
-extern fn pool_free_raw(pool: u64) = "kboot_pool_free";
-extern fn reactor_attach_raw(listen_fd: i32, shared_listen: i32) -> u64 = "kboot_reactor_attach";
-extern fn reactor_attach_pool_raw(listen_fd: i32, pool: u64, worker_id: i32) -> u64 = "kboot_reactor_attach_pool";
-extern fn reactor_open_raw(host: const u8[:], port: i32, reuse_port: i32) -> u64 = "kboot_reactor_open";
-extern fn reactor_local_port(r: u64) -> i32 = "kboot_reactor_local_port";
-extern fn reactor_wait_raw(r: u64, timeout_ms: i32, out_fds: i64[128]&, max_out: i32) -> i32 = "kboot_reactor_wait";
-extern fn reactor_close_peer(r: u64, fd: i64) = "kboot_reactor_close_peer";
-extern fn reactor_close(r: u64) = "kboot_reactor_close";
-extern fn fast_recv(fd: i64, out: u8[>..]&, max_bytes: i64) -> i64 = "kboot_fast_recv";
-extern fn fast_send(fd: i64, data: const u8[:]) -> i32 = "kboot_fast_send";
-extern fn fork_workers(total_workers: i32) -> i32 = "kboot_fork_workers";
-extern fn stop_forked_workers() = "kboot_stop_forked_workers";
-extern fn match_route_fast_raw(pattern: const u8[:], actual: const u8[:],
-                               n0: i64[8]&, n1: i64[8]&, v0: i64[8]&, v1: i64[8]&) -> i32 = "kboot_match_route_fast";
-extern fn fast_send_200_json(fd: i64, body: const u8[:], keep_alive: i32) -> i32 = "kboot_fast_send_200_json";
-extern fn append_200_json(wire: u8[>..]&, body: const u8[:], keep_alive: i32) = "kboot_append_200_json";
-extern fn http_parse_head_fast_raw(raw: const u8[:], out: i64[16]&) -> i32 = "kboot_http_parse_head_fast";
-extern fn recv_and_parse_head_raw(fd: i64, raw: u8[>..]&, max_bytes: i64, out: i64[16]&) -> i32 = "kboot_recv_and_parse_head";
-extern fn rt_create() -> u64 = "kboot_rt_create";
-extern fn rt_free(rt: u64) = "kboot_rt_free";
-extern fn rt_add_raw(rt: u64, method: const u8[:], pattern: const u8[:], route_id: i32) -> i32 = "kboot_rt_add";
-extern fn rt_match_raw(rt: u64, method: const u8[:], path: const u8[:],
-                       v0: i64[8]&, v1: i64[8]&, meta_out: i32[2]&) -> i32 = "kboot_rt_match";
-extern fn rt_param_idx_raw(rt: u64, meta_idx: i32, name: const u8[:]) -> i32 = "kboot_rt_param_idx";
+// ---------------------------------------------------------------------------
+// 100% Pure-K HTTP/1.1 Reactor, Atomic Accept Pool, Parser & Segment-Trie Router
+// Built strictly on K stdlib (`net` + `ffi` atomics) — Zero Custom C Code!
+// ---------------------------------------------------------------------------
+
+var g_http_lock_mem: u64 = 0;
+
+fn http_lock_acquire() {
+    if g_http_lock_mem == 0 {
+        g_http_lock_mem = ffi::alloc(8);
+        ffi::atomic_store_i64(g_http_lock_mem, 0);
+    }
+    while !ffi::atomic_cas_i64(g_http_lock_mem, 0, 1) {}
+}
+
+fn http_lock_release() {
+    if g_http_lock_mem != 0 {
+        ffi::atomic_store_i64(g_http_lock_mem, 0);
+    }
+}
+
+fn listen_open_raw(host: const u8[:], port: i32, reuse_port: i32) -> i32 {
+    let _ = reuse_port;
+    let fd = net::listen_tcp(host, port);
+    if fd <= 0 { return -1; }
+    return fd as! i32;
+}
+
+fn listen_close_raw(fd: i32) {
+    if fd > 0 { net::close(fd); }
+}
+
+// Cache-line-spaced atomic least-connections pool (slot 0 = nworkers, slot 1+i = worker i count)
+fn pool_create_raw(total_workers: i32) -> u64 {
+    var nw = total_workers;
+    if nw < 1 { nw = 1; }
+    if nw > 64 { nw = 64; }
+    let mem = ffi::alloc(65 * 64);
+    if mem == 0 { return 0; }
+    ffi::atomic_store_i64(mem, nw);
+    for i in 64 {
+        ffi::atomic_store_i64(mem + ((i + 1) * 64) as u64, 0);
+    }
+    return mem;
+}
+
+fn pool_free_raw(pool: u64) {
+    if pool != 0 { ffi::free(pool); }
+}
+
+struct PureReactor {
+    active: bool = false,
+    listen_fd: i64 = -1,
+    local_port: i32 = 0,
+    shared_listen: bool = false,
+    owns_listen: bool = false,
+    accept_defer: i32 = 0,
+    worker_id: i32 = 0,
+    pool: u64 = 0,
+    peer_cnt: i32 = 0,
+    peers: i64[512] = [-1; 512],
+}
+
+var g_reactors: PureReactor[64] = [PureReactor { .. }; 64];
+
+fn reactor_attach_core(fd: i32, shared_listen: bool, pool: u64, worker_id: i32, owns_listen: bool) -> u64 {
+    if fd <= 0 { return 0; }
+    let lport = net::local_port(fd);
+    http_lock_acquire();
+    var slot: i64 = -1;
+    for i in 64 {
+        if !g_reactors[i].active {
+            g_reactors[i] = PureReactor {
+                active: true,
+                listen_fd: fd,
+                local_port: if lport > 0 { lport } else { 0 },
+                shared_listen: shared_listen,
+                owns_listen: owns_listen,
+                accept_defer: 0,
+                worker_id: if worker_id >= 0 && worker_id < 64 { worker_id } else { 0 },
+                pool: pool,
+                peer_cnt: 0,
+                ..
+            };
+            slot = i;
+            break;
+        }
+    }
+    http_lock_release();
+    if slot < 0 { return 0; }
+    return (slot + 1) as u64;
+}
+
+fn reactor_attach_raw(listen_fd: i32, shared_listen: i32) -> u64 {
+    return reactor_attach_core(listen_fd, shared_listen != 0, 0, 0, true);
+}
+
+fn reactor_attach_pool_raw(listen_fd: i32, pool: u64, worker_id: i32) -> u64 {
+    let nw = if pool != 0 { ffi::atomic_load_i64(pool) } else { 1 };
+    return reactor_attach_core(listen_fd, nw > 1, pool, worker_id, false);
+}
+
+fn reactor_open_raw(host: const u8[:], port: i32, reuse_port: i32) -> u64 {
+    let fd = listen_open_raw(host, port, reuse_port);
+    if fd < 0 { return 0; }
+    let r = reactor_attach_core(fd, false, 0, 0, true);
+    if r == 0 { listen_close_raw(fd); }
+    return r;
+}
+
+fn reactor_local_port(r: u64) -> i32 {
+    if r == 0 || r > 64 { return 0; }
+    return g_reactors[(r - 1) as i64].local_port;
+}
+
+fn worker_should_accept_idx(idx: i64) -> bool {
+    let pool = g_reactors[idx].pool;
+    if pool == 0 { return true; }
+    let nw = ffi::atomic_load_i64(pool);
+    if nw <= 1 { return true; }
+    let wid = g_reactors[idx].worker_id;
+    let mine = ffi::atomic_load_i64(pool + ((wid + 1) * 64) as u64);
+    var min_c = mine;
+    for i in nw {
+        let c = ffi::atomic_load_i64(pool + ((i + 1) * 64) as u64);
+        if c < min_c { min_c = c; }
+    }
+    return mine <= min_c;
+}
+
+fn reactor_try_accept_idx(idx: i64) -> i32 {
+    let shared = g_reactors[idx].shared_listen;
+    if shared && !worker_should_accept_idx(idx) {
+        if g_reactors[idx].accept_defer < 2 {
+            g_reactors[idx].accept_defer += 1;
+            return 0;
+        }
+    }
+    g_reactors[idx].accept_defer = 0;
+    let max_acc: i32 = if shared { 1 } else { 32 };
+    var acc: i32 = 0;
+    while acc < max_acc && g_reactors[idx].peer_cnt < 512 {
+        let p = net::accept(g_reactors[idx].listen_fd, 0);
+        if p <= 0 { break; }
+        let _ = net::set_timeout(p, 5000, 5000);
+        let pos = g_reactors[idx].peer_cnt;
+        g_reactors[idx].peers[pos] = p;
+        g_reactors[idx].peer_cnt = pos + 1;
+        if shared && g_reactors[idx].pool != 0 {
+            let wid = g_reactors[idx].worker_id;
+            let _ = ffi::atomic_add_i64(g_reactors[idx].pool + ((wid + 1) * 64) as u64, 1);
+        }
+        acc += 1;
+    }
+    return acc;
+}
+
+fn reactor_wait_raw(rh: u64, timeout_ms: i32, out_fds: i64[128]&, max_out: i32) -> i32 {
+    if rh == 0 || rh > 64 || max_out <= 0 { return 0; }
+    let idx = (rh - 1) as i64;
+    if !g_reactors[idx].active { return 0; }
+    let lim = if max_out < 128 { max_out } else { 128 };
+    let deadline_ns = if timeout_ms > 0 { clock_ns() + (timeout_ms as i64) * 1000000 } else { 0 };
+
+    loop {
+        let _ = reactor_try_accept_idx(idx);
+        var ready_cnt: i32 = 0;
+        let pcnt = g_reactors[idx].peer_cnt;
+        var i: i32 = 0;
+        while i < pcnt && ready_cnt < lim {
+            let pfd = g_reactors[idx].peers[i];
+            if pfd > 0 {
+                let pr = net::poll_read(pfd, 0);
+                if pr != 0 {
+                    out_fds[ready_cnt] = pfd;
+                    ready_cnt += 1;
+                }
+            }
+            i += 1;
+        }
+        if ready_cnt > 0 { return ready_cnt; }
+        if timeout_ms <= 0 { return 0; }
+        let rem_ns = deadline_ns - clock_ns();
+        if rem_ns <= 0 { return 0; }
+        if g_reactors[idx].peer_cnt == 0 {
+            var wms = (rem_ns + 999999) / 1000000;
+            if wms > 50 { wms = 50; }
+            let p = net::accept(g_reactors[idx].listen_fd, wms as! i32);
+            if p > 0 {
+                let _ = net::set_timeout(p, 5000, 5000);
+                g_reactors[idx].peers[0] = p;
+                g_reactors[idx].peer_cnt = 1;
+                if g_reactors[idx].shared_listen && g_reactors[idx].pool != 0 {
+                    let wid = g_reactors[idx].worker_id;
+                    let _ = ffi::atomic_add_i64(g_reactors[idx].pool + ((wid + 1) * 64) as u64, 1);
+                }
+                if net::poll_read(p, 1) != 0 {
+                    out_fds[0] = p;
+                    return 1;
+                }
+            }
+        } else {
+            sleep_ms(1);
+        }
+    }
+    return 0;
+}
+
+fn reactor_close_peer(rh: u64, fd: i64) {
+    if fd <= 0 { return; }
+    if rh > 0 && rh <= 64 {
+        let idx = (rh - 1) as i64;
+        if g_reactors[idx].active {
+            let pcnt = g_reactors[idx].peer_cnt;
+            var i: i32 = 0;
+            while i < pcnt {
+                if g_reactors[idx].peers[i] == fd {
+                    let last = pcnt - 1;
+                    g_reactors[idx].peers[i] = g_reactors[idx].peers[last];
+                    g_reactors[idx].peers[last] = -1;
+                    g_reactors[idx].peer_cnt = last;
+                    if g_reactors[idx].shared_listen && g_reactors[idx].pool != 0 {
+                        let wid = g_reactors[idx].worker_id;
+                        let _ = ffi::atomic_add_i64(g_reactors[idx].pool + ((wid + 1) * 64) as u64, -1);
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        }
+    }
+    net::close(fd);
+}
+
+fn reactor_close(rh: u64) {
+    if rh == 0 || rh > 64 { return; }
+    let idx = (rh - 1) as i64;
+    if !g_reactors[idx].active { return; }
+    var i: i32 = 0;
+    while i < g_reactors[idx].peer_cnt {
+        if g_reactors[idx].peers[i] > 0 { net::close(g_reactors[idx].peers[i]); }
+        i += 1;
+    }
+    if g_reactors[idx].owns_listen && g_reactors[idx].listen_fd > 0 {
+        net::close(g_reactors[idx].listen_fd);
+    }
+    http_lock_acquire();
+    g_reactors[idx] = PureReactor { .. };
+    http_lock_release();
+}
+
+fn fast_recv(fd: i64, out: u8[>..]&, max_bytes: i64) -> i64 {
+    if fd <= 0 || max_bytes <= 0 { return -1; }
+    return net::read_some(fd, out, max_bytes);
+}
+
+fn fast_send(fd: i64, data: const u8[:]) -> i32 {
+    if fd <= 0 { return 0; }
+    if data.len == 0 { return 1; }
+    return if net::write_all(fd, data) { 1 } else { 0 };
+}
+
+fn fork_workers(total_workers: i32) -> i32 {
+    let _ = total_workers;
+    return 0;
+}
+
+fn stop_forked_workers() {}
+
+fn append_200_json(wire: u8[>..]&, body: const u8[:], keep_alive: i32) {
+    wire.append(if keep_alive != 0 {
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nConnection: keep-alive\r\nContent-Length: "
+    } else {
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: "
+    });
+    format(wire, body.len);
+    wire.append("\r\n\r\n");
+    if body.len > 0 { wire.append(body); }
+}
+
+fn fast_send_200_json(fd: i64, body: const u8[:], keep_alive: i32) -> i32 {
+    var wire: u8[>..] = [];
+    append_200_json(wire, body, keep_alive);
+    return fast_send(fd, wire[..]);
+}
+
+// Pure-K single-pass parameterized route matcher (returns >=0 param count, -1 mismatch, -2 fallback)
+fn match_route_fast_raw(pattern: const u8[:], actual: const u8[:],
+                        n0: i64[8]&, n1: i64[8]&, v0: i64[8]&, v1: i64[8]&) -> i32 {
+    let plen = pattern.len;
+    let alen = actual.len;
+    if plen <= 0 || alen <= 0 || pattern[0] != '/' || actual[0] != '/' { return -1; }
+    var pcnt: i32 = 0;
+    var pi: i64 = 1;
+    var ai: i64 = 1;
+    while pi < plen {
+        let c0 = pattern[pi];
+        if (c0 == '{' || c0 == ':' || c0 == '*') && pattern[pi - 1] == '/' {
+            if actual[ai - 1] != '/' { return -1; }
+            var seg_end = pi + 1;
+            while seg_end < plen && pattern[seg_end] != '/' { seg_end += 1; }
+            let p_more = seg_end < plen;
+            let seg_len = seg_end - pi;
+            if c0 == '{' && seg_len > 2 && pattern[seg_end - 1] == '}' {
+                if !p_more && seg_len > 5 && pattern[seg_end - 4] == '.' && pattern[seg_end - 3] == '.' && pattern[seg_end - 2] == '.' {
+                    return -2;
+                }
+                let a_start = ai;
+                while ai < alen {
+                    let ac = actual[ai];
+                    if ac == '/' { break; }
+                    if ac == '%' { return -2; }
+                    ai += 1;
+                }
+                let a_more = ai < alen;
+                if ai == a_start || p_more != a_more { return -1; }
+                if pcnt < 8 {
+                    n0[pcnt] = pi + 1;
+                    n1[pcnt] = seg_end - 1;
+                    v0[pcnt] = a_start;
+                    v1[pcnt] = ai;
+                    pcnt += 1;
+                }
+                if !p_more { return pcnt; }
+                pi = seg_end + 1;
+                ai += 1;
+                continue;
+            }
+            if c0 == ':' && seg_len > 1 {
+                let a_start = ai;
+                while ai < alen {
+                    let ac = actual[ai];
+                    if ac == '/' { break; }
+                    if ac == '%' { return -2; }
+                    ai += 1;
+                }
+                let a_more = ai < alen;
+                if ai == a_start || p_more != a_more { return -1; }
+                if pcnt < 8 {
+                    n0[pcnt] = pi + 1;
+                    n1[pcnt] = seg_end;
+                    v0[pcnt] = a_start;
+                    v1[pcnt] = ai;
+                    pcnt += 1;
+                }
+                if !p_more { return pcnt; }
+                pi = seg_end + 1;
+                ai += 1;
+                continue;
+            }
+            if c0 == '*' && !p_more { return -2; }
+        }
+        if ai >= alen || actual[ai] != c0 { return -1; }
+        pi += 1;
+        ai += 1;
+    }
+    return if ai == alen { pcnt } else { -1 };
+}
+
+// Pure-K RFC 9112 hardened single-pass HTTP/1.1 request head parser.
+// Rejects duplicate Content-Length and Content-Length + Transfer-Encoding smuggling, and >64 header floods.
+// Returns: 1 = complete head parsed, 0 = incomplete, -1 = malformed/smuggling.
+fn http_parse_head_fast_raw(raw: const u8[:], out: i64[16]&) -> i32 {
+    let n = raw.len;
+    if n < 4 { return 0; }
+    var p: i64 = 0;
+    while p < n && raw[p] != ' ' && raw[p] != '\r' { p += 1; }
+    if p == 0 || p >= n || raw[p] != ' ' { return if p >= n { 0 } else { -1 }; }
+    let sp1 = p;
+    p += 1;
+
+    let target_start = p;
+    var qm_off: i64 = -1;
+    var flags: i64 = 0;
+    while p < n {
+        let c = raw[p];
+        if c == ' ' { break; }
+        if c == '\r' || c == '\n' { return -1; }
+        if c == '?' && qm_off < 0 { qm_off = p - target_start; }
+        else if c == '%' && qm_off < 0 { flags |= 16; }
+        p += 1;
+    }
+    if p == target_start || p >= n { return if p >= n { 0 } else { -1 }; }
+    let target_end = p;
+    p += 1;
+
+    let ver_start = p;
+    while p < n && raw[p] != '\r' { p += 1; }
+    if p + 1 >= n { return 0; }
+    if raw[p + 1] != '\n' { return -1; }
+    let ver_end = p;
+    if ver_end - ver_start == 8 && raw[ver_start..ver_end] == "HTTP/1.1" {
+        flags |= 32;
+    }
+    p += 2;
+
+    let hdrs_start = p;
+    var cl_val: i64 = 0;
+    var orig_v0: i64 = -1; var orig_v1: i64 = -1;
+    var auth_v0: i64 = -1; var auth_v1: i64 = -1;
+    var trace_v0: i64 = -1; var trace_v1: i64 = -1;
+    var hdr_end: i64 = -1;
+    var hdr_count: i32 = 0;
+
+    while p < n {
+        if raw[p] == '\r' {
+            if p + 1 >= n { return 0; }
+            if raw[p + 1] == '\n' {
+                hdr_end = if p == hdrs_start { hdrs_start - 2 } else { p - 2 };
+                break;
+            }
+            return -1;
+        }
+        hdr_count += 1;
+        if hdr_count > 64 { return -1; }
+        var cr = p;
+        while cr < n && raw[cr] != '\r' { cr += 1; }
+        if cr + 1 >= n { return 0; }
+        if raw[cr + 1] != '\n' { return -1; }
+
+        let k0 = raw[p] | 32;
+        if k0 == 'c' || k0 == 'a' || k0 == 'o' || k0 == 't' || k0 == 'x' {
+            let line = raw[p..cr];
+            let colon = find(line, ":");
+            if colon > 0 {
+                let k = line[..colon];
+                var vs = p + colon + 1;
+                while vs < cr && (raw[vs] == ' ' || raw[vs] == '\t') { vs += 1; }
+                var ve = cr;
+                while ve > vs && (raw[ve - 1] == ' ' || raw[ve - 1] == '\t') { ve -= 1; }
+                let val = raw[vs..ve];
+                if k0 == 'c' {
+                    if eq_fold(k, "content-length") {
+                        // RFC 9112 §6.3: reject duplicate Content-Length
+                        if (flags & 1) != 0 || val.len == 0 || val.len > 15 { return -1; }
+                        var v: i64 = 0;
+                        for ch in val {
+                            if ch < '0' || ch > '9' { return -1; }
+                            v = v * 10 + (ch - '0');
+                        }
+                        cl_val = v;
+                        flags |= 1;
+                    } else if eq_fold(k, "connection") {
+                        if eq_fold(val, "keep-alive") || find_fold(val, "keep-alive") >= 0 { flags |= 8; }
+                        if eq_fold(val, "close") || find_fold(val, "close") >= 0 { flags |= 4; }
+                    }
+                } else if k0 == 'a' && eq_fold(k, "authorization") {
+                    auth_v0 = vs - hdrs_start;
+                    auth_v1 = ve - hdrs_start;
+                } else if k0 == 'o' && eq_fold(k, "origin") {
+                    orig_v0 = vs - hdrs_start;
+                    orig_v1 = ve - hdrs_start;
+                } else if k0 == 't' && eq_fold(k, "transfer-encoding") {
+                    if find_fold(val, "chunked") >= 0 { flags |= 2; }
+                } else if k0 == 'x' {
+                    if eq_fold(k, "x-trace-id") {
+                        trace_v0 = vs - hdrs_start;
+                        trace_v1 = ve - hdrs_start;
+                    } else if eq_fold(k, "x-forwarded-for") {
+                        flags |= 64;
+                    }
+                }
+            }
+        }
+        p = cr + 2;
+    }
+    if hdr_end < 0 { return 0; }
+    // RFC 9112 §6.3: reject conflicting Content-Length + Transfer-Encoding (HTTP Request Smuggling)
+    if (flags & 1) != 0 && (flags & 2) != 0 { return -1; }
+
+    out[0]  = hdr_end;
+    out[1]  = sp1;
+    out[2]  = target_start;
+    out[3]  = target_end;
+    out[4]  = ver_start;
+    out[5]  = ver_end;
+    out[6]  = hdrs_start;
+    out[7]  = flags;
+    out[8]  = cl_val;
+    out[9]  = qm_off;
+    out[10] = orig_v0; out[11] = orig_v1;
+    out[12] = auth_v0; out[13] = auth_v1;
+    out[14] = trace_v0; out[15] = trace_v1;
+    return 1;
+}
+
+fn recv_and_parse_head_raw(fd: i64, raw: u8[>..]&, max_bytes: i64, out: i64[16]&) -> i32 {
+    let n = fast_recv(fd, raw, max_bytes);
+    if n == 0 { return 0; }
+    if n == -2 { return 2; }
+    if n < 0 { return -1; }
+    if raw.len < 4 { return 3; }
+    let pr = http_parse_head_fast_raw(raw[..], out);
+    if pr == 1 { return 1; }
+    if pr < 0 { return -1; }
+    return 3;
+}
+
+// Pure-K Flat Segment-Trie RouteTable (`rt_*`)
+struct RtLitEdge {
+    seg: u8[..47] = "",
+    child_idx: i32 = -1,
+    next_edge: i32 = -1,
+}
+
+struct RtNode {
+    first_edge: i32 = -1,
+    param_child: i32 = -1,
+    meta_by_method: i32[8] = [-1; 8],
+}
+
+struct RtMeta {
+    pnames: u8[..31][8] = [""; 8],
+    pcnt: i32 = 0,
+    route_id: i32 = -1,
+}
+
+struct PureRouteTable {
+    active: bool = false,
+    node_cnt: i32 = 0,
+    edge_cnt: i32 = 0,
+    meta_cnt: i32 = 0,
+    nodes: RtNode[256] = [RtNode { .. }; 256],
+    edges: RtLitEdge[512] = [RtLitEdge { .. }; 512],
+    metas: RtMeta[256] = [RtMeta { .. }; 256],
+}
+
+var g_route_tables: PureRouteTable[16] = [PureRouteTable { .. }; 16];
+
+fn rt_method_idx(m: const u8[:]) -> i32 {
+    if m.len == 0 { return 7; }
+    let c0 = m[0];
+    if c0 == 'G' && m.len == 3 { return 0; }
+    if c0 == 'P' {
+        if m.len == 4 && m[1] == 'O' { return 1; }
+        if m.len == 3 && m[1] == 'U' { return 2; }
+        if m.len == 5 && m[1] == 'A' { return 3; }
+    }
+    if c0 == 'D' && m.len == 6 { return 4; }
+    if c0 == 'H' && m.len == 4 { return 5; }
+    if c0 == 'O' && m.len == 7 { return 6; }
+    return 7;
+}
+
+fn rt_create() -> u64 {
+    http_lock_acquire();
+    var slot: i64 = -1;
+    for i in 16 {
+        if !g_route_tables[i].active {
+            g_route_tables[i] = PureRouteTable { active: true, node_cnt: 1, .. };
+            slot = i;
+            break;
+        }
+    }
+    http_lock_release();
+    if slot < 0 { return 0; }
+    return (slot + 1) as u64;
+}
+
+fn rt_free(rt: u64) {
+    if rt == 0 || rt > 16 { return; }
+    http_lock_acquire();
+    g_route_tables[(rt - 1) as i64] = PureRouteTable { .. };
+    http_lock_release();
+}
+
+fn rt_add_raw(rt: u64, method: const u8[:], pattern: const u8[:], route_id: i32) -> i32 {
+    if rt == 0 || rt > 16 || pattern.len <= 0 || pattern[0] != '/' { return 0; }
+    let idx = (rt - 1) as i64;
+    if !g_route_tables[idx].active { return 0; }
+    let midx = rt_method_idx(method);
+    var cur: i32 = 0;
+    var meta = RtMeta { route_id: route_id, .. };
+
+    var pos: i64 = 1;
+    let plen = pattern.len;
+    while pos <= plen {
+        var end = pos;
+        while end < plen && pattern[end] != '/' { end += 1; }
+        let seg = pattern[pos..end];
+        let slen = seg.len;
+
+        if slen > 2 && seg[0] == '{' && seg[slen - 1] == '}' {
+            if meta.pcnt < 8 {
+                meta.pnames[meta.pcnt] = kboot_ddd::clip(seg[1..slen - 1], 31);
+                meta.pcnt += 1;
+            }
+            if g_route_tables[idx].nodes[cur].param_child < 0 {
+                if g_route_tables[idx].node_cnt >= 256 { return 0; }
+                let ch = g_route_tables[idx].node_cnt;
+                g_route_tables[idx].node_cnt = ch + 1;
+                g_route_tables[idx].nodes[ch] = RtNode { .. };
+                g_route_tables[idx].nodes[cur].param_child = ch;
+            }
+            cur = g_route_tables[idx].nodes[cur].param_child;
+        } else if slen > 1 && seg[0] == ':' {
+            if meta.pcnt < 8 {
+                meta.pnames[meta.pcnt] = kboot_ddd::clip(seg[1..], 31);
+                meta.pcnt += 1;
+            }
+            if g_route_tables[idx].nodes[cur].param_child < 0 {
+                if g_route_tables[idx].node_cnt >= 256 { return 0; }
+                let ch = g_route_tables[idx].node_cnt;
+                g_route_tables[idx].node_cnt = ch + 1;
+                g_route_tables[idx].nodes[ch] = RtNode { .. };
+                g_route_tables[idx].nodes[cur].param_child = ch;
+            }
+            cur = g_route_tables[idx].nodes[cur].param_child;
+        } else {
+            var found: i32 = -1;
+            var e = g_route_tables[idx].nodes[cur].first_edge;
+            while e >= 0 {
+                if g_route_tables[idx].edges[e].seg[..] == seg {
+                    found = g_route_tables[idx].edges[e].child_idx;
+                    break;
+                }
+                e = g_route_tables[idx].edges[e].next_edge;
+            }
+            if found < 0 {
+                if g_route_tables[idx].node_cnt >= 256 || g_route_tables[idx].edge_cnt >= 512 { return 0; }
+                let ch = g_route_tables[idx].node_cnt;
+                g_route_tables[idx].node_cnt = ch + 1;
+                g_route_tables[idx].nodes[ch] = RtNode { .. };
+                let ei = g_route_tables[idx].edge_cnt;
+                g_route_tables[idx].edge_cnt = ei + 1;
+                g_route_tables[idx].edges[ei] = RtLitEdge {
+                    seg: kboot_ddd::clip(seg, 47),
+                    child_idx: ch,
+                    next_edge: g_route_tables[idx].nodes[cur].first_edge,
+                };
+                g_route_tables[idx].nodes[cur].first_edge = ei;
+                found = ch;
+            }
+            cur = found;
+        }
+        if end >= plen { break; }
+        pos = end + 1;
+    }
+
+    if g_route_tables[idx].meta_cnt >= 256 { return 0; }
+    let mi = g_route_tables[idx].meta_cnt;
+    g_route_tables[idx].meta_cnt = mi + 1;
+    g_route_tables[idx].metas[mi] = meta;
+    g_route_tables[idx].nodes[cur].meta_by_method[midx] = mi;
+    return 1;
+}
+
+fn rt_match_raw(rt: u64, method: const u8[:], path: const u8[:],
+                v0: i64[8]&, v1: i64[8]&, meta_out: i32[2]&) -> i32 {
+    if rt == 0 || rt > 16 || path.len <= 0 || path[0] != '/' { return -1; }
+    let idx = (rt - 1) as i64;
+    if !g_route_tables[idx].active { return -1; }
+    let midx = rt_method_idx(method);
+    let pe = path.len;
+    var cur: i32 = 0;
+    var pcnt: i32 = 0;
+    var sp: i64 = 1;
+    loop {
+        var ep = sp;
+        while ep < pe && path[ep] != '/' { ep += 1; }
+        let seg = path[sp..ep];
+        var next_node: i32 = -1;
+        var e = g_route_tables[idx].nodes[cur].first_edge;
+        while e >= 0 {
+            if g_route_tables[idx].edges[e].seg[..] == seg {
+                next_node = g_route_tables[idx].edges[e].child_idx;
+                break;
+            }
+            e = g_route_tables[idx].edges[e].next_edge;
+        }
+        if next_node < 0 {
+            let pch = g_route_tables[idx].nodes[cur].param_child;
+            if pch >= 0 && seg.len > 0 {
+                if pcnt < 8 {
+                    v0[pcnt] = sp;
+                    v1[pcnt] = ep;
+                    pcnt += 1;
+                }
+                next_node = pch;
+            } else {
+                return -1;
+            }
+        }
+        cur = next_node;
+        if ep >= pe { break; }
+        sp = ep + 1;
+    }
+    var mi = g_route_tables[idx].nodes[cur].meta_by_method[midx];
+    if mi < 0 { mi = g_route_tables[idx].nodes[cur].meta_by_method[7]; }
+    if mi < 0 { return -1; }
+    meta_out[0] = pcnt;
+    meta_out[1] = mi;
+    return g_route_tables[idx].metas[mi].route_id;
+}
+
+fn rt_param_idx_raw(rt: u64, meta_idx: i32, name: const u8[:]) -> i32 {
+    if rt == 0 || rt > 16 || meta_idx < 0 || name.len == 0 { return -1; }
+    let idx = (rt - 1) as i64;
+    if !g_route_tables[idx].active || meta_idx >= g_route_tables[idx].meta_cnt { return -1; }
+    let pcnt = g_route_tables[idx].metas[meta_idx].pcnt;
+    var i: i32 = 0;
+    while i < pcnt {
+        if g_route_tables[idx].metas[meta_idx].pnames[i][..] == name { return i; }
+        i += 1;
+    }
+    return -1;
+}
 
 root struct Request {
     method: u8[..15] = "GET",
@@ -332,6 +1012,14 @@ fn resp_set_header(resp: Response&, name: const u8[:], value: const u8[:]) {
         }
     }
     resp.headers.push(HeaderKV { name: k, value: v });
+}
+
+// OWASP enterprise security response headers helper
+fn resp_security_headers(resp: Response&) {
+    resp_set_header(resp, "X-Content-Type-Options", "nosniff");
+    resp_set_header(resp, "X-Frame-Options", "DENY");
+    resp_set_header(resp, "Referrer-Policy", "strict-origin-when-cross-origin");
+    resp_set_header(resp, "X-XSS-Protection", "0");
 }
 
 fn resp_json(resp: Response&, status: i32, body: const u8[:]) {

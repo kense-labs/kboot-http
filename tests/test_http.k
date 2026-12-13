@@ -97,5 +97,34 @@ fn main() {
     assert(find(raw3, "text/event-stream") >= 0);
     assert(find(raw3, "event: wake\ndata: {\"kinds\":[\"message\"]}\n\n") >= 0);
 
+    // Test Enterprise RFC 9112 Request Smuggling & Header Flood protection
+    var pinfo: i64[16] = [0; 16];
+    let dup_cl = "POST /api HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello";
+    assert(kboot_http::http_parse_head_fast_raw(dup_cl, pinfo) == -1);
+    let cl_te = "POST /api HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    assert(kboot_http::http_parse_head_fast_raw(cl_te, pinfo) == -1);
+    var flood: u8[>..] = [];
+    flood.append("GET / HTTP/1.1\r\n");
+    for hi in 65 { format(flood, "X-H-", hi, ": v\r\n"); }
+    flood.append("\r\n");
+    assert(kboot_http::http_parse_head_fast_raw(flood[..], pinfo) == -1);
+
+    // Test Pure-K Segment-Trie RouteTable & OWASP Security Headers
+    let rt = kboot_http::rt_create();
+    defer kboot_http::rt_free(rt);
+    assert(kboot_http::rt_add(rt, "GET", "/v1/users/me", 10));
+    assert(kboot_http::rt_add(rt, "GET", "/v1/users/{id}", 20));
+    assert(kboot_http::rt_add(rt, "POST", "/v1/users/{id}", 30));
+    var rq_static = kboot_http::Request { method: "GET", path: "/v1/users/me", .. };
+    assert(kboot_http::rt_match(rt, rq_static) == 10);
+    var rq_param = kboot_http::Request { method: "GET", path: "/v1/users/usr_99", .. };
+    assert(kboot_http::rt_match(rt, rq_param) == 20);
+    assert(kboot_http::req_param(rq_param, "id") == "usr_99");
+    var rq_post = kboot_http::Request { method: "POST", path: "/v1/users/usr_99", .. };
+    assert(kboot_http::rt_match(rt, rq_post) == 30);
+    var sec_resp = kboot_http::Response { .. };
+    kboot_http::resp_security_headers(sec_resp);
+    assert(sec_resp.headers.len == 4);
+
     print("kboot_http tests passed");
 }
