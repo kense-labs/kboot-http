@@ -281,6 +281,210 @@ fn resp_error(resp: Response&, err: kboot_ddd::DomainError) {
     resp_json(resp, kboot_ddd::error_http_status(err), out[..]);
 }
 
+// Append a Set-Cookie header (supports multiple cookies via separate headers).
+fn resp_set_cookie(resp: Response&, name: const u8[:], value: const u8[:],
+                   path: const u8[:], max_age_sec: i64, http_only: bool,
+                   secure: bool, same_site: const u8[:]) {
+    var val: u8[>..] = [];
+    format(val, name, "=", value);
+    if path.len > 0 { format(val, "; Path=", path); }
+    if max_age_sec >= 0 { format(val, "; Max-Age=", max_age_sec); }
+    if http_only { val.append("; HttpOnly"); }
+    if secure { val.append("; Secure"); }
+    if same_site.len > 0 { format(val, "; SameSite=", same_site); }
+    resp.headers.push(HeaderKV { name: "Set-Cookie", value: kboot_ddd::clip(val[..], 511) });
+}
+
+// Apply hardened OWASP security response headers.
+fn resp_apply_security_headers(resp: Response&) {
+    resp_set_header(resp, "X-Content-Type-Options", "nosniff");
+    resp_set_header(resp, "X-Frame-Options", "DENY");
+    resp_set_header(resp, "Referrer-Policy", "strict-origin-when-cross-origin");
+    resp_set_header(resp, "Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+}
+
+// ---------------------------------------------------------------------------
+// Multipart/Form-Data Parser (RFC 7578) for File Uploads
+// ---------------------------------------------------------------------------
+
+struct MultipartPart {
+    name: u8[..127] = "",
+    filename: u8[..255] = "",
+    content_type: u8[..127] = "application/octet-stream",
+    data_off: i64 = 0,
+    data_len: i64 = 0,
+}
+
+root struct MultipartForm {
+    parts: MultipartPart[>..<] = [],
+    arena: u8[>..] = [],
+}
+
+fn extract_quoted_param(header_val: const u8[:], key: const u8[:], out: u8[>..]&) -> bool {
+    var needle: u8[>..] = [];
+    format(needle, key, "=");
+    let pos = find_fold(header_val, needle[..]);
+    if pos < 0 { return false; }
+    let rest = trim(header_val[pos + needle.len..]);
+    if rest.len == 0 { return false; }
+    if rest[0] == '"' {
+        let endq = find(rest[1..], "\"");
+        if endq < 0 { return false; }
+        out.append(rest[1..1 + endq]);
+        return true;
+    }
+    let semi = find(rest, ";");
+    let end = if semi < 0 { rest.len } else { semi };
+    out.append(trim(rest[..end]));
+    return true;
+}
+
+fn parse_multipart(content_type: const u8[:], body: const u8[:], form: MultipartForm&) -> bool {
+    form.parts.clear();
+    form.arena.clear();
+    if find_fold(content_type, "multipart/form-data") < 0 { return false; }
+    var boundary: u8[>..] = [];
+    if !extract_quoted_param(content_type, "boundary", boundary) || boundary.len == 0 { return false; }
+
+    var delim: u8[>..] = [];
+    format(delim, "--", boundary[..]);
+    var pos = find(body, delim[..]);
+    if pos < 0 { return false; }
+
+    loop {
+        pos += delim.len;
+        if pos + 2 <= body.len && body[pos] == '-' && body[pos + 1] == '-' { break; }
+        if pos + 2 <= body.len && body[pos] == '\r' && body[pos + 1] == '\n' { pos += 2; }
+        else if pos < body.len && body[pos] == '\n' { pos += 1; }
+        else { break; }
+
+        let next_pos = find(body[pos..], delim[..]);
+        if next_pos < 0 { break; }
+        var part_raw = body[pos..pos + next_pos];
+        // Strip trailing CRLF or LF preceding next boundary
+        if part_raw.len >= 2 && part_raw[part_raw.len - 2] == '\r' && part_raw[part_raw.len - 1] == '\n' {
+            part_raw = part_raw[..part_raw.len - 2];
+        } else if part_raw.len >= 1 && part_raw[part_raw.len - 1] == '\n' {
+            part_raw = part_raw[..part_raw.len - 1];
+        }
+
+        let hdr_sep = find(part_raw, "\r\n\r\n");
+        let sep_len: i64 = if hdr_sep >= 0 { 4 } else { 2 };
+        let hdr_end = if hdr_sep >= 0 { hdr_sep } else { find(part_raw, "\n\n") };
+        if hdr_end < 0 {
+            pos = pos + next_pos;
+            continue;
+        }
+        let hdr_block = part_raw[..hdr_end];
+        let payload = part_raw[hdr_end + sep_len..];
+
+        var pname: u8[>..] = [];
+        var fname: u8[>..] = [];
+        var ctype: u8[>..] = [];
+        var hp: i64 = 0;
+        while hp < hdr_block.len {
+            let nl = find(hdr_block[hp..], "\n");
+            let end = if nl < 0 { hdr_block.len } else { hp + nl };
+            let line = trim(hdr_block[hp..end]);
+            let colon = find(line, ":");
+            if colon > 0 {
+                let hk = trim(line[..colon]);
+                let hv = trim(line[colon + 1..]);
+                if eq_fold(hk, "Content-Disposition") {
+                    let _ = extract_quoted_param(hv, "name", pname);
+                    let _ = extract_quoted_param(hv, "filename", fname);
+                } else if eq_fold(hk, "Content-Type") {
+                    ctype.clear();
+                    ctype.append(hv);
+                }
+            }
+            if nl < 0 { break; }
+            hp = end + 1;
+        }
+
+        let off = form.arena.len;
+        form.arena.append(payload);
+        form.parts.push(MultipartPart {
+            name: kboot_ddd::clip(pname[..], 127),
+            filename: kboot_ddd::clip(fname[..], 255),
+            content_type: if ctype.len > 0 { kboot_ddd::clip(ctype[..], 127) } else { "application/octet-stream" },
+            data_off: off,
+            data_len: payload.len,
+        });
+        pos = pos + next_pos;
+    }
+    return form.parts.len > 0;
+}
+
+fn multipart_part_data(form: const MultipartForm&, idx: i64) -> const u8[:] {
+    let p = form.parts[idx];
+    return form.arena[p.data_off..p.data_off + p.data_len];
+}
+
+fn multipart_find_field(form: const MultipartForm&, name: const u8[:]) -> i64 {
+    for i in form.parts.len {
+        if form.parts[i].name[..] == name { return i; }
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Traversal-Safe Static File Server with MIME Detection & ETag / 304 Support
+// ---------------------------------------------------------------------------
+
+fn mime_for_path(path: const u8[:]) -> const u8[:] {
+    if ends_with(path, ".html") || ends_with(path, ".htm") { return "text/html; charset=utf-8"; }
+    if ends_with(path, ".css") { return "text/css; charset=utf-8"; }
+    if ends_with(path, ".js") || ends_with(path, ".mjs") { return "application/javascript; charset=utf-8"; }
+    if ends_with(path, ".json") { return "application/json; charset=utf-8"; }
+    if ends_with(path, ".svg") { return "image/svg+xml"; }
+    if ends_with(path, ".png") { return "image/png"; }
+    if ends_with(path, ".jpg") || ends_with(path, ".jpeg") { return "image/jpeg"; }
+    if ends_with(path, ".webp") { return "image/webp"; }
+    if ends_with(path, ".ico") { return "image/x-icon"; }
+    if ends_with(path, ".wasm") { return "application/wasm"; }
+    if ends_with(path, ".pdf") { return "application/pdf"; }
+    if ends_with(path, ".md") || ends_with(path, ".txt") { return "text/plain; charset=utf-8"; }
+    return "application/octet-stream";
+}
+
+fn is_safe_rel_path(rel: const u8[:]) -> bool {
+    if rel.len == 0 || rel[0] == '/' || rel[0] == '\\' { return false; }
+    if find(rel, "..") >= 0 || find(rel, "\\") >= 0 { return false; }
+    for c in rel {
+        if c == 0 { return false; }
+    }
+    return true;
+}
+
+fn serve_static_file(req: const Request&, resp: Response&, root_dir: const u8[:],
+                     rel_path: const u8[:], cache_control: const u8[:]) -> bool {
+    if !is_safe_rel_path(rel_path) {
+        resp_error(resp, kboot_ddd::err_forbidden("invalid static path"));
+        return false;
+    }
+    var full: u8[>..] = [];
+    format(full, root_dir, "/", rel_path);
+    var content: u8[>..] = [];
+    if !read_file(full[..], content) {
+        return false;
+    }
+    let h = hash(content[..]);
+    var etag: u8[>..] = [];
+    format(etag, "W/\"", content.len, "-", h, "\"");
+    resp_set_header(resp, "ETag", etag[..]);
+    if cache_control.len > 0 {
+        resp_set_header(resp, "Cache-Control", cache_control);
+    }
+    let inm = trim(req_header(req, "If-None-Match"));
+    if inm.len > 0 && inm == etag[..] {
+        resp_empty(resp, 304);
+        return true;
+    }
+    resp_bytes(resp, 200, mime_for_path(rel_path), content[..]);
+    return true;
+}
+
 fn resp_apply_cors(resp: Response&, origin: const u8[:], allow_origins: const u8[:]) {
     if origin.len == 0 { return; }
     var allowed: u8[>..] = [];
