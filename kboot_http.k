@@ -22,6 +22,7 @@ decorator Patch(path: const u8[:]) on fn;
 decorator Delete(path: const u8[:]) on fn;
 decorator Route(method: const u8[:], path: const u8[:]) on fn;
 decorator Middleware(name: const u8[:]) on fn;
+decorator UseMiddleware(name: const u8[:]) on fn;
 decorator RequireAuth() on fn;
 decorator RequireRole(role: const u8[:]) on fn;
 decorator Throttle(max_requests: i64, window_ms: i64) on fn;
@@ -537,7 +538,7 @@ fn match_route(method: const u8[:], pattern: const u8[:], req: Request&) -> bool
     if method != "*" && req.method[..] != method && !eq_fold(method, req.method[..]) { return false; }
     let actual = req.path[..];
     if pattern == actual {
-        req.params.clear();
+        if req.params.len > 0 { req.params.clear(); }
         return true;
     }
     if pattern.len == 0 || actual.len == 0 || pattern[0] != '/' || actual[0] != '/' { return false; }
@@ -1188,6 +1189,53 @@ fn resp_json_struct<T>(resp: Response&, status: i32, payload: T) {
     resp_json(resp, status, out[..]);
 }
 
+// Conditional GET JSON response with weak ETag (`If-None-Match` -> 304 Not Modified).
+fn resp_json_etag(req: const Request&, resp: Response&, status: i32, body: const u8[:]) {
+    let h = hash(body);
+    var etag: u8[>..] = [];
+    format(etag, "W/\"", body.len, "-", h, "\"");
+    resp_set_header(resp, "ETag", etag[..]);
+    let inm = trim(req_header(req, "If-None-Match"));
+    if inm.len > 0 && inm == etag[..] {
+        resp_empty(resp, 304);
+        return;
+    }
+    resp_json(resp, status, body);
+}
+
+// Bind URL query string parameters (`?page=2&active=true`) directly into typed struct T.
+fn bind_query<T>(req: const Request&, target: T&) -> i64 {
+    return kboot_validation::from_urlencoded(req.query[..], target);
+}
+
+// Bind `application/x-www-form-urlencoded` body into typed struct T.
+fn bind_form<T>(req: const Request&, target: T&) -> i64 {
+    return kboot_validation::from_urlencoded(req.body[..], target);
+}
+
+// Bind URL-encoded form body into typed struct T + run all compile-time validation decorators.
+fn bind_form_and_validate<T>(req: const Request&, resp: Response&, target: T&) -> bool {
+    let _ = kboot_validation::from_urlencoded(req.body[..], target);
+    var bag = kboot_validation::ValidationBag { .. };
+    if !kboot_validation::validate(target, bag) {
+        var out: u8[>..] = [];
+        kboot_validation::bag_format_422_json(bag, out);
+        resp_json(resp, 422, out[..]);
+        return false;
+    }
+    return true;
+}
+
+// Invoke a named `@Middleware("name")` handler declared in `namespace kboot_middleware`.
+fn invoke_named_middleware<Ctx>(ctx: Ctx&, req: Request&, resp: Response&, mw_name: const u8[:]) -> bool {
+    const for <MN, MF, MM> in decorated<Middleware, namespace kboot_middleware> {
+        if MM.name == mw_name {
+            if !MF(ctx, req, resp) { return false; }
+        }
+    }
+    return true;
+}
+
 // Route specificity: 0 = exact static path, 1 = parameterized (:x / {x}), 2 = wildcard (*x / {x...}).
 fn path_specificity(pattern: const u8[:]) -> i32 {
     if find(pattern, "*") >= 0 || find(pattern, "...}") >= 0 { return 2; }
@@ -1228,6 +1276,18 @@ fn finish_dispatched_route(metrics: kboot_config::Metrics&, resp: Response&, t0_
     kboot_config::metric_observe(metrics, "kboot_http_duration_us", if dt_us > 0 { dt_us } else { 1 });
 }
 
+// Fast-path pass matcher: pass 0 checks direct `pattern == req.path` first (single memcmp!).
+fn match_route_pass(method: const u8[:], pattern: const u8[:], pass: i32, req: Request&) -> bool {
+    if pass == 0 {
+        if pattern != req.path[..] { return false; }
+        if path_specificity(pattern) != 0 { return false; }
+        if method != "*" && req.method[..] != method && !eq_fold(method, req.method[..]) { return false; }
+        if req.params.len > 0 { req.params.clear(); }
+        return true;
+    }
+    return path_specificity(pattern) == pass && match_route(method, pattern, req);
+}
+
 // Production compile-time declarative route dispatcher across `namespace kboot_routes`.
 // Specificity order: static routes -> parameterized routes -> wildcard routes.
 // Guards (@Throttle, @RequireRole, @RequireAuth, @CacheControl, @Deprecated) are compiled
@@ -1242,7 +1302,7 @@ fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics:
         let p_i32 = pass as! i32;
         if req.method[..] == "GET" {
             const for <Name, Handler, Meta> in decorated<Get, namespace kboot_routes> {
-                if path_specificity(Meta.path) == p_i32 && match_route("GET", Meta.path, req) {
+                if match_route_pass("GET", Meta.path, p_i32, req) {
                     const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
                         const if TN == Name {
                             if !route_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
@@ -1265,6 +1325,11 @@ fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics:
                         const if DN == Name {
                             resp_set_header(resp, "Deprecation", "true");
                             resp_set_header(resp, "X-Deprecated-Reason", DM.reason);
+                        }
+                    }
+                    const for <WN, WF, WM> in decorated<UseMiddleware, namespace kboot_routes> {
+                        const if WN == Name {
+                            if !invoke_named_middleware(ctx, req, resp, WM.name) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                         }
                     }
                     Handler(ctx, req, resp);
@@ -1274,7 +1339,7 @@ fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics:
             }
         } else if req.method[..] == "POST" {
             const for <Name, Handler, Meta> in decorated<Post, namespace kboot_routes> {
-                if path_specificity(Meta.path) == p_i32 && match_route("POST", Meta.path, req) {
+                if match_route_pass("POST", Meta.path, p_i32, req) {
                     const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
                         const if TN == Name {
                             if !route_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
@@ -1297,6 +1362,11 @@ fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics:
                         const if DN == Name {
                             resp_set_header(resp, "Deprecation", "true");
                             resp_set_header(resp, "X-Deprecated-Reason", DM.reason);
+                        }
+                    }
+                    const for <WN, WF, WM> in decorated<UseMiddleware, namespace kboot_routes> {
+                        const if WN == Name {
+                            if !invoke_named_middleware(ctx, req, resp, WM.name) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                         }
                     }
                     Handler(ctx, req, resp);
@@ -1306,7 +1376,7 @@ fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics:
             }
         } else if req.method[..] == "PUT" {
             const for <Name, Handler, Meta> in decorated<Put, namespace kboot_routes> {
-                if path_specificity(Meta.path) == p_i32 && match_route("PUT", Meta.path, req) {
+                if match_route_pass("PUT", Meta.path, p_i32, req) {
                     const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
                         const if TN == Name {
                             if !route_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
@@ -1329,6 +1399,11 @@ fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics:
                         const if DN == Name {
                             resp_set_header(resp, "Deprecation", "true");
                             resp_set_header(resp, "X-Deprecated-Reason", DM.reason);
+                        }
+                    }
+                    const for <WN, WF, WM> in decorated<UseMiddleware, namespace kboot_routes> {
+                        const if WN == Name {
+                            if !invoke_named_middleware(ctx, req, resp, WM.name) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                         }
                     }
                     Handler(ctx, req, resp);
@@ -1338,7 +1413,7 @@ fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics:
             }
         } else if req.method[..] == "PATCH" {
             const for <Name, Handler, Meta> in decorated<Patch, namespace kboot_routes> {
-                if path_specificity(Meta.path) == p_i32 && match_route("PATCH", Meta.path, req) {
+                if match_route_pass("PATCH", Meta.path, p_i32, req) {
                     const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
                         const if TN == Name {
                             if !route_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
@@ -1361,6 +1436,11 @@ fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics:
                         const if DN == Name {
                             resp_set_header(resp, "Deprecation", "true");
                             resp_set_header(resp, "X-Deprecated-Reason", DM.reason);
+                        }
+                    }
+                    const for <WN, WF, WM> in decorated<UseMiddleware, namespace kboot_routes> {
+                        const if WN == Name {
+                            if !invoke_named_middleware(ctx, req, resp, WM.name) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                         }
                     }
                     Handler(ctx, req, resp);
@@ -1370,7 +1450,7 @@ fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics:
             }
         } else if req.method[..] == "DELETE" {
             const for <Name, Handler, Meta> in decorated<Delete, namespace kboot_routes> {
-                if path_specificity(Meta.path) == p_i32 && match_route("DELETE", Meta.path, req) {
+                if match_route_pass("DELETE", Meta.path, p_i32, req) {
                     const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
                         const if TN == Name {
                             if !route_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
@@ -1393,6 +1473,11 @@ fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics:
                         const if DN == Name {
                             resp_set_header(resp, "Deprecation", "true");
                             resp_set_header(resp, "X-Deprecated-Reason", DM.reason);
+                        }
+                    }
+                    const for <WN, WF, WM> in decorated<UseMiddleware, namespace kboot_routes> {
+                        const if WN == Name {
+                            if !invoke_named_middleware(ctx, req, resp, WM.name) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                         }
                     }
                     Handler(ctx, req, resp);
@@ -1403,7 +1488,7 @@ fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics:
         }
 
         const for <Name, Handler, Meta> in decorated<Route, namespace kboot_routes> {
-            if path_specificity(Meta.path) == p_i32 && match_route(Meta.method, Meta.path, req) {
+            if match_route_pass(Meta.method, Meta.path, p_i32, req) {
                 const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
                     const if TN == Name {
                         if !route_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
@@ -1426,6 +1511,11 @@ fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics:
                     const if DN == Name {
                         resp_set_header(resp, "Deprecation", "true");
                         resp_set_header(resp, "X-Deprecated-Reason", DM.reason);
+                    }
+                }
+                const for <WN, WF, WM> in decorated<UseMiddleware, namespace kboot_routes> {
+                    const if WN == Name {
+                        if !invoke_named_middleware(ctx, req, resp, WM.name) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                     }
                 }
                 Handler(ctx, req, resp);
