@@ -9,9 +9,10 @@ import net;
 import json;
 import kboot_ddd;
 import kboot_config;
+import kboot_validation;
 
 // ---------------------------------------------------------------------------
-// Compile-Time Route & Middleware Decorators (Laravel-for-Rust style)
+// Compile-Time Route, Policy, Throttle, Caching & OpenAPI Decorators (v0.4.0)
 // ---------------------------------------------------------------------------
 
 decorator Get(path: const u8[:]) on fn;
@@ -21,6 +22,12 @@ decorator Patch(path: const u8[:]) on fn;
 decorator Delete(path: const u8[:]) on fn;
 decorator Route(method: const u8[:], path: const u8[:]) on fn;
 decorator Middleware(name: const u8[:]) on fn;
+decorator RequireAuth() on fn;
+decorator RequireRole(role: const u8[:]) on fn;
+decorator Throttle(max_requests: i64, window_ms: i64) on fn;
+decorator CacheControl(value: const u8[:]) on fn;
+decorator Deprecated(reason: const u8[:]) on fn;
+decorator OpenApi(summary: const u8[:], tag: const u8[:]) on fn;
 
 // ---------------------------------------------------------------------------
 // ASCII / URL Encoding Helpers
@@ -1144,4 +1151,430 @@ fn serve_one<Handler>(peer: i64, cfg: const ServerConfig&) {
         resp_json(resp, 404, "{\"error\":\"not_found\",\"message\":\"Route not found\"}");
     }
     let _ = write_response_ex(peer, resp, false, wire_buf);
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Boilerplate DTO Binding, Struct JSON Response & Declarative Router (v0.4.0)
+// Controllers contribute functions to `namespace kboot_routes`:
+//   @kboot_http::Post("/v1/orders")
+//   @kboot_http::RequireRole("member")
+//   @kboot_http::Throttle(60, 60000)
+//   @kboot_http::OpenApi("Create order", "Orders")
+//   fn kboot_routes::create_order(ctx: AppCtx&, req: kboot_http::Request&, resp: kboot_http::Response&)
+// ---------------------------------------------------------------------------
+
+fn bind_json<T>(req: const Request&, resp: Response&, target: T&) -> bool {
+    if !kboot_validation::from_json(req.body[..], target) {
+        resp_json(resp, 400, "{\"code\":400,\"error\":\"bad_json\",\"message\":\"request body must be a valid JSON object\"}");
+        return false;
+    }
+    return true;
+}
+
+fn bind_and_validate<T>(req: const Request&, resp: Response&, target: T&) -> bool {
+    var bag = kboot_validation::ValidationBag { .. };
+    if !kboot_validation::bind_validate_json(req.body[..], target, bag) {
+        var out: u8[>..] = [];
+        kboot_validation::bag_format_422_json(bag, out);
+        resp_json(resp, 422, out[..]);
+        return false;
+    }
+    return true;
+}
+
+fn resp_json_struct<T>(resp: Response&, status: i32, payload: T) {
+    var out: u8[>..] = [];
+    kboot_validation::to_json(payload, out);
+    resp_json(resp, status, out[..]);
+}
+
+// Route specificity: 0 = exact static path, 1 = parameterized (:x / {x}), 2 = wildcard (*x / {x...}).
+fn path_specificity(pattern: const u8[:]) -> i32 {
+    if find(pattern, "*") >= 0 || find(pattern, "...}") >= 0 { return 2; }
+    if find(pattern, ":") >= 0 || find(pattern, "{") >= 0 { return 1; }
+    return 0;
+}
+
+fn route_throttle_key(req: const Request&, route_name: const u8[:], out: u8[>..]&) {
+    let xff = trim(req_header(req, "X-Forwarded-For"));
+    let client = if xff.len > 0 { xff } else if req.remote_ip.len > 0 { req.remote_ip[..] } else { "local" };
+    format(out, route_name, "|", client);
+}
+
+fn route_check_throttle(rl: RateLimiter&, metrics: kboot_config::Metrics&, req: const Request&,
+                        resp: Response&, route_name: const u8[:], max_req: i64, window_ms: i64) -> bool {
+    var k: u8[>..] = [];
+    route_throttle_key(req, route_name, k);
+    let rem, allowed = rate_limit_allow(rl, k[..], max_req, window_ms, kboot_ddd::now_ms());
+    var rem_s: u8[>..] = []; format(rem_s, rem);
+    resp_set_header(resp, "X-RateLimit-Remaining", rem_s[..]);
+    if !allowed {
+        kboot_config::metric_inc(metrics, "kboot_http_rate_limited_total", 1);
+        let retry_s = if window_ms >= 1000 { window_ms / 1000 } else { 1 };
+        var rs: u8[>..] = []; format(rs, retry_s);
+        resp_set_header(resp, "Retry-After", rs[..]);
+        resp_apply_security_headers(resp);
+        resp_error(resp, kboot_ddd::err_rate_limited("rate limit exceeded"));
+        return false;
+    }
+    return true;
+}
+
+fn finish_dispatched_route(metrics: kboot_config::Metrics&, resp: Response&, t0_ns: i64) {
+    if !resp.streamed {
+        resp_apply_security_headers(resp);
+    }
+    let dt_us = (time_ns() - t0_ns) / 1000;
+    kboot_config::metric_observe(metrics, "kboot_http_duration_us", if dt_us > 0 { dt_us } else { 1 });
+}
+
+// Production compile-time declarative route dispatcher across `namespace kboot_routes`.
+// Specificity order: static routes -> parameterized routes -> wildcard routes.
+// Guards (@Throttle, @RequireRole, @RequireAuth, @CacheControl, @Deprecated) are compiled
+// ONLY onto routes carrying those decorators (zero overhead on undecorated routes!).
+// Trailing block `CheckAuth`: `{ ctx, req, resp, min_role => bool }` (returns false & sets 401/403 on denial).
+fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics: kboot_config::Metrics&,
+                                           req: Request&, resp: Response&) -> bool {
+    let t0_ns = time_ns();
+    kboot_config::metric_inc(metrics, "kboot_http_requests_total", 1);
+
+    for pass in 3 {
+        let p_i32 = pass as! i32;
+        if req.method[..] == "GET" {
+            const for <Name, Handler, Meta> in decorated<Get, namespace kboot_routes> {
+                if path_specificity(Meta.path) == p_i32 && match_route("GET", Meta.path, req) {
+                    const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
+                        const if TN == Name {
+                            if !route_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
+                        }
+                    }
+                    const for <RN, RF, RM> in decorated<RequireRole, namespace kboot_routes> {
+                        const if RN == Name {
+                            if !CheckAuth(ctx, req, resp, RM.role) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    const for <AN, AF, AM> in decorated<RequireAuth, namespace kboot_routes> {
+                        const if AN == Name {
+                            if !CheckAuth(ctx, req, resp, "") { finish_dispatched_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    const for <CN, CF, CM> in decorated<CacheControl, namespace kboot_routes> {
+                        const if CN == Name { resp_set_header(resp, "Cache-Control", CM.value); }
+                    }
+                    const for <DN, DF, DM> in decorated<Deprecated, namespace kboot_routes> {
+                        const if DN == Name {
+                            resp_set_header(resp, "Deprecation", "true");
+                            resp_set_header(resp, "X-Deprecated-Reason", DM.reason);
+                        }
+                    }
+                    Handler(ctx, req, resp);
+                    finish_dispatched_route(metrics, resp, t0_ns);
+                    return true;
+                }
+            }
+        } else if req.method[..] == "POST" {
+            const for <Name, Handler, Meta> in decorated<Post, namespace kboot_routes> {
+                if path_specificity(Meta.path) == p_i32 && match_route("POST", Meta.path, req) {
+                    const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
+                        const if TN == Name {
+                            if !route_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
+                        }
+                    }
+                    const for <RN, RF, RM> in decorated<RequireRole, namespace kboot_routes> {
+                        const if RN == Name {
+                            if !CheckAuth(ctx, req, resp, RM.role) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    const for <AN, AF, AM> in decorated<RequireAuth, namespace kboot_routes> {
+                        const if AN == Name {
+                            if !CheckAuth(ctx, req, resp, "") { finish_dispatched_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    const for <CN, CF, CM> in decorated<CacheControl, namespace kboot_routes> {
+                        const if CN == Name { resp_set_header(resp, "Cache-Control", CM.value); }
+                    }
+                    const for <DN, DF, DM> in decorated<Deprecated, namespace kboot_routes> {
+                        const if DN == Name {
+                            resp_set_header(resp, "Deprecation", "true");
+                            resp_set_header(resp, "X-Deprecated-Reason", DM.reason);
+                        }
+                    }
+                    Handler(ctx, req, resp);
+                    finish_dispatched_route(metrics, resp, t0_ns);
+                    return true;
+                }
+            }
+        } else if req.method[..] == "PUT" {
+            const for <Name, Handler, Meta> in decorated<Put, namespace kboot_routes> {
+                if path_specificity(Meta.path) == p_i32 && match_route("PUT", Meta.path, req) {
+                    const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
+                        const if TN == Name {
+                            if !route_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
+                        }
+                    }
+                    const for <RN, RF, RM> in decorated<RequireRole, namespace kboot_routes> {
+                        const if RN == Name {
+                            if !CheckAuth(ctx, req, resp, RM.role) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    const for <AN, AF, AM> in decorated<RequireAuth, namespace kboot_routes> {
+                        const if AN == Name {
+                            if !CheckAuth(ctx, req, resp, "") { finish_dispatched_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    const for <CN, CF, CM> in decorated<CacheControl, namespace kboot_routes> {
+                        const if CN == Name { resp_set_header(resp, "Cache-Control", CM.value); }
+                    }
+                    const for <DN, DF, DM> in decorated<Deprecated, namespace kboot_routes> {
+                        const if DN == Name {
+                            resp_set_header(resp, "Deprecation", "true");
+                            resp_set_header(resp, "X-Deprecated-Reason", DM.reason);
+                        }
+                    }
+                    Handler(ctx, req, resp);
+                    finish_dispatched_route(metrics, resp, t0_ns);
+                    return true;
+                }
+            }
+        } else if req.method[..] == "PATCH" {
+            const for <Name, Handler, Meta> in decorated<Patch, namespace kboot_routes> {
+                if path_specificity(Meta.path) == p_i32 && match_route("PATCH", Meta.path, req) {
+                    const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
+                        const if TN == Name {
+                            if !route_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
+                        }
+                    }
+                    const for <RN, RF, RM> in decorated<RequireRole, namespace kboot_routes> {
+                        const if RN == Name {
+                            if !CheckAuth(ctx, req, resp, RM.role) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    const for <AN, AF, AM> in decorated<RequireAuth, namespace kboot_routes> {
+                        const if AN == Name {
+                            if !CheckAuth(ctx, req, resp, "") { finish_dispatched_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    const for <CN, CF, CM> in decorated<CacheControl, namespace kboot_routes> {
+                        const if CN == Name { resp_set_header(resp, "Cache-Control", CM.value); }
+                    }
+                    const for <DN, DF, DM> in decorated<Deprecated, namespace kboot_routes> {
+                        const if DN == Name {
+                            resp_set_header(resp, "Deprecation", "true");
+                            resp_set_header(resp, "X-Deprecated-Reason", DM.reason);
+                        }
+                    }
+                    Handler(ctx, req, resp);
+                    finish_dispatched_route(metrics, resp, t0_ns);
+                    return true;
+                }
+            }
+        } else if req.method[..] == "DELETE" {
+            const for <Name, Handler, Meta> in decorated<Delete, namespace kboot_routes> {
+                if path_specificity(Meta.path) == p_i32 && match_route("DELETE", Meta.path, req) {
+                    const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
+                        const if TN == Name {
+                            if !route_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
+                        }
+                    }
+                    const for <RN, RF, RM> in decorated<RequireRole, namespace kboot_routes> {
+                        const if RN == Name {
+                            if !CheckAuth(ctx, req, resp, RM.role) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    const for <AN, AF, AM> in decorated<RequireAuth, namespace kboot_routes> {
+                        const if AN == Name {
+                            if !CheckAuth(ctx, req, resp, "") { finish_dispatched_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    const for <CN, CF, CM> in decorated<CacheControl, namespace kboot_routes> {
+                        const if CN == Name { resp_set_header(resp, "Cache-Control", CM.value); }
+                    }
+                    const for <DN, DF, DM> in decorated<Deprecated, namespace kboot_routes> {
+                        const if DN == Name {
+                            resp_set_header(resp, "Deprecation", "true");
+                            resp_set_header(resp, "X-Deprecated-Reason", DM.reason);
+                        }
+                    }
+                    Handler(ctx, req, resp);
+                    finish_dispatched_route(metrics, resp, t0_ns);
+                    return true;
+                }
+            }
+        }
+
+        const for <Name, Handler, Meta> in decorated<Route, namespace kboot_routes> {
+            if path_specificity(Meta.path) == p_i32 && match_route(Meta.method, Meta.path, req) {
+                const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
+                    const if TN == Name {
+                        if !route_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
+                    }
+                }
+                const for <RN, RF, RM> in decorated<RequireRole, namespace kboot_routes> {
+                    const if RN == Name {
+                        if !CheckAuth(ctx, req, resp, RM.role) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
+                    }
+                }
+                const for <AN, AF, AM> in decorated<RequireAuth, namespace kboot_routes> {
+                    const if AN == Name {
+                        if !CheckAuth(ctx, req, resp, "") { finish_dispatched_route(metrics, resp, t0_ns); return true; }
+                    }
+                }
+                const for <CN, CF, CM> in decorated<CacheControl, namespace kboot_routes> {
+                    const if CN == Name { resp_set_header(resp, "Cache-Control", CM.value); }
+                }
+                const for <DN, DF, DM> in decorated<Deprecated, namespace kboot_routes> {
+                    const if DN == Name {
+                        resp_set_header(resp, "Deprecation", "true");
+                        resp_set_header(resp, "X-Deprecated-Reason", DM.reason);
+                    }
+                }
+                Handler(ctx, req, resp);
+                finish_dispatched_route(metrics, resp, t0_ns);
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+// Convenience dispatcher for public/simple apps without custom auth or rate-limiter state.
+fn dispatch_routes<Ctx>(ctx: Ctx&, req: Request&, resp: Response&) -> bool {
+    var rl = RateLimiter { .. };
+    var metrics = kboot_config::Metrics { .. };
+    return dispatch_routes_guarded(ctx, rl, metrics, req, resp) { c, rq, rs, role =>
+        let _ = c; let _ = rq; let _ = rs; let _ = role;
+        true
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Compile-Time Route Manifest & OpenAPI 3.1.0 Spec Generator
+// ---------------------------------------------------------------------------
+
+struct RouteMetaInfo {
+    role: u8[..31] = "",
+    requires_auth: bool = false,
+    summary: u8[..127] = "",
+    tag: u8[..63] = "default",
+    deprecated: bool = false,
+    throttle_max: i64 = 0,
+    throttle_win_ms: i64 = 0,
+}
+
+fn collect_route_meta(handler_name: const u8[:]) -> RouteMetaInfo {
+    var info = RouteMetaInfo { .. };
+    const for <N, F, M> in decorated<RequireAuth, namespace kboot_routes> {
+        if N == handler_name { info.requires_auth = true; }
+    }
+    const for <N, F, M> in decorated<RequireRole, namespace kboot_routes> {
+        if N == handler_name { info.requires_auth = true; info.role = kboot_ddd::clip(M.role, 31); }
+    }
+    const for <N, F, M> in decorated<OpenApi, namespace kboot_routes> {
+        if N == handler_name {
+            info.summary = kboot_ddd::clip(M.summary, 127);
+            info.tag = kboot_ddd::clip(M.tag, 63);
+        }
+    }
+    const for <N, F, M> in decorated<Deprecated, namespace kboot_routes> {
+        if N == handler_name { info.deprecated = true; }
+    }
+    const for <N, F, M> in decorated<Throttle, namespace kboot_routes> {
+        if N == handler_name { info.throttle_max = M.max_requests; info.throttle_win_ms = M.window_ms; }
+    }
+    return info;
+}
+
+fn append_route_manifest_item(out: u8[>..]&, count: i64&, method: const u8[:], path: const u8[:], name: const u8[:]) {
+    let m = collect_route_meta(name);
+    if count > 0 { out.push(','); }
+    out.append("{\"method\":"); json::format_string(out, method);
+    out.append(",\"path\":"); json::format_string(out, path);
+    out.append(",\"handler\":"); json::format_string(out, name);
+    out.append(",\"auth\":"); json::format_bool(out, m.requires_auth);
+    if m.role.len > 0 { out.append(",\"role\":"); json::format_string(out, m.role[..]); }
+    if m.summary.len > 0 { out.append(",\"summary\":"); json::format_string(out, m.summary[..]); }
+    out.append(",\"tag\":"); json::format_string(out, m.tag[..]);
+    if m.deprecated { out.append(",\"deprecated\":true"); }
+    if m.throttle_max > 0 {
+        out.append(",\"throttle\":{\"max\":"); json::format_int(out, m.throttle_max);
+        out.append(",\"window_ms\":"); json::format_int(out, m.throttle_win_ms);
+        out.push('}');
+    }
+    out.push('}');
+    count += 1;
+}
+
+fn routes_manifest_json(out: u8[>..]&) {
+    out.push('[');
+    var count: i64 = 0;
+    const for <N, F, M> in decorated<Get, namespace kboot_routes> { append_route_manifest_item(out, count, "GET", M.path, N); }
+    const for <N, F, M> in decorated<Post, namespace kboot_routes> { append_route_manifest_item(out, count, "POST", M.path, N); }
+    const for <N, F, M> in decorated<Put, namespace kboot_routes> { append_route_manifest_item(out, count, "PUT", M.path, N); }
+    const for <N, F, M> in decorated<Patch, namespace kboot_routes> { append_route_manifest_item(out, count, "PATCH", M.path, N); }
+    const for <N, F, M> in decorated<Delete, namespace kboot_routes> { append_route_manifest_item(out, count, "DELETE", M.path, N); }
+    const for <N, F, M> in decorated<Route, namespace kboot_routes> { append_route_manifest_item(out, count, M.method, M.path, N); }
+    out.push(']');
+}
+
+fn openapi_add_unique_path(paths: u8[..127][>..<]&, p: const u8[:]) {
+    let clipped = kboot_ddd::clip(p, 127);
+    for i in paths.len {
+        if paths[i][..] == clipped { return; }
+    }
+    paths.push(clipped);
+}
+
+fn openapi_emit_op(out: u8[>..]&, op_count: i64&, method_lower: const u8[:], name: const u8[:]) {
+    let m = collect_route_meta(name);
+    if op_count > 0 { out.push(','); }
+    json::format_string(out, method_lower);
+    out.append(":{\"operationId\":"); json::format_string(out, name);
+    out.append(",\"summary\":"); json::format_string(out, if m.summary.len > 0 { m.summary[..] } else { name });
+    out.append(",\"tags\":["); json::format_string(out, m.tag[..]); out.push(']');
+    if m.deprecated { out.append(",\"deprecated\":true"); }
+    if m.requires_auth {
+        out.append(",\"security\":[{\"bearerAuth\":[]}]");
+        if m.role.len > 0 { out.append(",\"x-required-role\":"); json::format_string(out, m.role[..]); }
+    }
+    out.append(",\"responses\":{\"200\":{\"description\":\"OK\"}}}");
+    op_count += 1;
+}
+
+// Generate an OpenAPI 3.1.0 JSON specification directly from compile-time route decorators.
+fn openapi_json(title: const u8[:], version: const u8[:], out: u8[>..]&) {
+    var paths: u8[..127][>..<] = [];
+    const for <N, F, M> in decorated<Get, namespace kboot_routes> { openapi_add_unique_path(paths, M.path); }
+    const for <N, F, M> in decorated<Post, namespace kboot_routes> { openapi_add_unique_path(paths, M.path); }
+    const for <N, F, M> in decorated<Put, namespace kboot_routes> { openapi_add_unique_path(paths, M.path); }
+    const for <N, F, M> in decorated<Patch, namespace kboot_routes> { openapi_add_unique_path(paths, M.path); }
+    const for <N, F, M> in decorated<Delete, namespace kboot_routes> { openapi_add_unique_path(paths, M.path); }
+    const for <N, F, M> in decorated<Route, namespace kboot_routes> { openapi_add_unique_path(paths, M.path); }
+
+    out.append("{\"openapi\":\"3.1.0\",\"info\":{\"title\":");
+    json::format_string(out, title);
+    out.append(",\"version\":");
+    json::format_string(out, version);
+    out.append("},\"components\":{\"securitySchemes\":{\"bearerAuth\":{\"type\":\"http\",\"scheme\":\"bearer\",\"bearerFormat\":\"JWT\"}}},\"paths\":{");
+    for pi in paths.len {
+        let p = paths[pi][..];
+        if pi > 0 { out.push(','); }
+        json::format_string(out, p);
+        out.append(":{");
+        var oc: i64 = 0;
+        const for <N, F, M> in decorated<Get, namespace kboot_routes> { if M.path == p { openapi_emit_op(out, oc, "get", N); } }
+        const for <N, F, M> in decorated<Post, namespace kboot_routes> { if M.path == p { openapi_emit_op(out, oc, "post", N); } }
+        const for <N, F, M> in decorated<Put, namespace kboot_routes> { if M.path == p { openapi_emit_op(out, oc, "put", N); } }
+        const for <N, F, M> in decorated<Patch, namespace kboot_routes> { if M.path == p { openapi_emit_op(out, oc, "patch", N); } }
+        const for <N, F, M> in decorated<Delete, namespace kboot_routes> { if M.path == p { openapi_emit_op(out, oc, "delete", N); } }
+        const for <N, F, M> in decorated<Route, namespace kboot_routes> {
+            if M.path == p {
+                var lm: u8[>..] = [];
+                for c in M.method { lm.push(ascii_lower(c)); }
+                openapi_emit_op(out, oc, lm[..], N);
+            }
+        }
+        out.push('}');
+    }
+    out.append("}}");
 }
