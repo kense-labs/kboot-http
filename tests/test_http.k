@@ -3,6 +3,22 @@ import net;
 import kboot_http from "..";
 import kboot_ddd;
 
+struct BindDto {
+    name: u8[..63] = "",
+    age: i64 = 0,
+}
+
+struct DummyCtx {
+    tag: i64 = 0,
+}
+
+@kboot_http::Get("/v1/ctx-ping")
+fn kboot_routes::ctx_ping(ctx: DummyCtx&, req: kboot_http::Request&, resp: kboot_http::Response&) {
+    let _ = req;
+    ctx.tag += 1;
+    kboot_http::resp_json(resp, 200, "{\"ctx\":true}");
+}
+
 @kboot_http::Get("/v1/workspaces/{id}/channels/{channel}")
 fn show_channel(req: kboot_http::Request&, resp: kboot_http::Response&) {
     let ws = kboot_http::req_param(req, "id");
@@ -46,7 +62,7 @@ fn main() {
     assert(listener > 0);
     defer net::close(listener);
     let port = net::local_port(listener);
-    let cfg = kboot_http::ServerConfig { host: "127.0.0.1", port: port, .. };
+    let cfg = kboot_http::ServerConfig { host: "127.0.0.1", port: port, cors_origins: "https://kspace.kense.ai", .. };
 
     // Test GET with path params + query + CORS
     let c1 = net::connect_tcp("127.0.0.1", port, 1000);
@@ -64,6 +80,52 @@ fn main() {
     assert(find(raw1, "HTTP/1.1 200 OK") >= 0);
     assert(find(raw1, "{\"ws\":\"ws_42\",\"ch\":\"general\",\"limit\":\"50\"}") >= 0);
     assert(find(raw1, "Access-Control-Allow-Origin: https://kspace.kense.ai") >= 0);
+    assert(find(raw1, "Vary: Origin") >= 0);
+
+    // Wildcard CORS must NEVER reflect arbitrary Origin with Allow-Credentials: true
+    var wc_resp = kboot_http::Response { .. };
+    kboot_http::resp_apply_cors(wc_resp, "https://evil.example", "*");
+    var saw_wc_star = false;
+    var saw_wc_creds = false;
+    for hi in wc_resp.headers.len {
+        if wc_resp.headers[hi].name[..] == "Access-Control-Allow-Origin" && wc_resp.headers[hi].value[..] == "*" { saw_wc_star = true; }
+        if wc_resp.headers[hi].name[..] == "Access-Control-Allow-Credentials" { saw_wc_creds = true; }
+    }
+    assert(saw_wc_star && !saw_wc_creds);
+
+    // CRLF header injection stripped in resp_set_header & bare LF smuggling rejected in parser
+    var crlf_resp = kboot_http::Response { .. };
+    kboot_http::resp_set_header(crlf_resp, "X-Test", "ok\r\nSet-Cookie: evil=1");
+    assert(find(crlf_resp.headers[0].value[..], "\r") < 0 && find(crlf_resp.headers[0].value[..], "\n") < 0);
+
+    // Chunked decoder rejects 64-bit integer overflow (-1), enforces max_body (-2), & consumes trailers
+    var ch_out: u8[>..] = [];
+    var ch_cons: i64 = 0;
+    assert(kboot_http::decode_chunked_status("7fffffffffffffff\r\nhello\r\n", 1024, ch_out, ch_cons) == -1);
+    assert(kboot_http::decode_chunked_status("1000\r\nhello\r\n", 1024, ch_out, ch_cons) == -2);
+    assert(kboot_http::decode_chunked_status("5\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\n", 1024, ch_out, ch_cons) == 1);
+    assert(ch_out[..] == "hello" && ch_cons == 29);
+
+    // PureRouteTable exact method matching (no DXXXXX -> DELETE or unknown -> wildcard aliasing)
+    let rt_sec = kboot_http::rt_create();
+    defer kboot_http::rt_free(rt_sec);
+    assert(kboot_http::rt_add(rt_sec, "DELETE", "/v1/item", 99));
+    assert(kboot_http::rt_add(rt_sec, "GET", "/v1/items/{id}", 42));
+    assert(!kboot_http::rt_add(rt_sec, "PROPFIND", "/v1/item", 77));
+    var rq_bogus = kboot_http::Request { method: "DXXXXX", path: "/v1/item", .. };
+    assert(kboot_http::rt_match(rt_sec, rq_bogus) < 0);
+
+    // Path normalization: %2F does not forge segments, %252F is single-decoded, // & trailing / collapse, %0d%0a rejected
+    var np: u8[>..] = [];
+    assert(!kboot_http::normalize_request_path("/v1/a%0d%0aX:1", np));
+    assert(kboot_http::normalize_request_path("//v1//item/", np) && np[..] == "/v1/item");
+    assert(kboot_http::normalize_request_path("/v1/items/a%2Fb", np) && np[..] == "/v1/items/a%2Fb");
+    var rq_pct = kboot_http::Request { method: "GET", path: "/v1/items/a%252Fb", .. };
+    assert(kboot_http::rt_match(rt_sec, rq_pct) == 42);
+    assert(kboot_http::req_param(rq_pct, "id") == "a%2Fb"); // single decode only!
+    var rq_slash = kboot_http::Request { method: "GET", path: "/v1/items/a%2Fb", .. };
+    assert(kboot_http::match_route("GET", "/v1/items/{id}", rq_slash));
+    assert(kboot_http::req_param(rq_slash, "id") == "a/b");
 
     // Test POST with JSON body
     let c2 = net::connect_tcp("127.0.0.1", port, 1000);
@@ -103,6 +165,10 @@ fn main() {
     assert(kboot_http::http_parse_head_fast_raw(dup_cl, pinfo) == -1);
     let cl_te = "POST /api HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
     assert(kboot_http::http_parse_head_fast_raw(cl_te, pinfo) == -1);
+    let bare_lf = "GET /api HTTP/1.1\r\nX-A: 1\nContent-Length: 5\r\n\r\n";
+    assert(kboot_http::http_parse_head_fast_raw(bare_lf, pinfo) == -1);
+    let sp_colon = "GET /api HTTP/1.1\r\nContent-Length : 5\r\n\r\n";
+    assert(kboot_http::http_parse_head_fast_raw(sp_colon, pinfo) == -1);
     var flood: u8[>..] = [];
     flood.append("GET / HTTP/1.1\r\n");
     for hi in 65 { format(flood, "X-H-", hi, ": v\r\n"); }
@@ -138,6 +204,421 @@ fn main() {
     var alog: u8[>..] = [];
     kboot_http::format_access_log_json(rq_etag, rs_etag, 145, alog);
     assert(find(alog, "\"status\":304") >= 0 && find(alog, "\"trace_id\":\"trc_ga1\"") >= 0);
+
+    // Test PureReactor idle keep-alive eviction tracking (prevents FD-reuse smuggling) & peer request caps
+    let r = kboot_http::reactor_open_raw("127.0.0.1", 0, 0);
+    assert(r != 0);
+    defer kboot_http::reactor_close(r);
+    kboot_http::reactor_set_keepalive_timeout(r, 15);
+    let rport = kboot_http::reactor_local_port(r);
+    let rc_idle = net::connect_tcp("127.0.0.1", rport, 1000);
+    assert(rc_idle > 0);
+    defer net::close(rc_idle);
+    var rfds: i64[128] = [0; 128];
+    var efds: i64[128] = [0; 128];
+    let _ = kboot_http::reactor_wait_raw(r, 10, rfds, 128);
+    assert(kboot_http::reactor_active_conns(r) == 1);
+    // Sleep past 15ms keepalive timeout + force eviction window
+    var evicted_total: i32 = 0;
+    for _ in 30 {
+        let _ = kboot_http::reactor_wait_raw(r, 50, rfds, 128);
+        evicted_total += kboot_http::reactor_take_evicted(r, efds);
+        if evicted_total > 0 { break; }
+    }
+    assert(evicted_total == 1 && kboot_http::reactor_active_conns(r) == 0);
+
+    // Pass-2 regressions: RFC 9112 smuggling, dot segments, trie backtrack, rightmost XFF, cookie truncation, HEAD/204/304, Vary exact match, chunked strictness
+    var pinfo: i64[16] = [0; 16];
+    assert(kboot_http::http_parse_head_fast_raw("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n", pinfo) == -1);
+    assert(kboot_http::http_parse_head_fast_raw("GET / HTTP/1.1\r\n Bad-Header: 1\r\n\r\n", pinfo) == -1);
+    assert(kboot_http::http_parse_head_fast_raw("GET / HTTP/1.1\nHost: x\r\n\r\n", pinfo) == -1);
+    var np: u8[>..] = [];
+    assert(!kboot_http::normalize_request_path("/a/../b", np));
+    assert(!kboot_http::normalize_request_path("/a/%2e%2e/b", np));
+    assert(!kboot_http::normalize_request_path("/a/./b", np));
+    assert(kboot_http::normalize_request_path("/.well-known/jwks.json", np) && np[..] == "/.well-known/jwks.json");
+
+    // Trie backtracking: literal `/users/me` + param `/users/:id/settings` must match `/users/me/settings`!
+    let bt_rt = kboot_http::rt_create();
+    defer kboot_http::rt_free(bt_rt);
+    assert(kboot_http::rt_add(bt_rt, "GET", "/users/me", 1));
+    assert(kboot_http::rt_add(bt_rt, "GET", "/users/:id/settings", 2));
+    var bt_req = kboot_http::Request { method: "GET", path: "/users/me/settings", .. };
+    assert(kboot_http::rt_match(bt_rt, bt_req) == 2);
+    assert(kboot_http::req_param(bt_req, "id") == "me");
+
+    // Rightmost XFF hop prevents spoofing leftmost client IP
+    var xff_req = kboot_http::Request { .. };
+    xff_req.headers.push(kboot_http::HeaderKV { name: "X-Forwarded-For", value: "1.1.1.1, 10.0.0.5" });
+    var tcfg = kboot_http::ServerConfig { trust_proxy: true, .. };
+    kboot_http::apply_trusted_proxy_ip(-1, xff_req, tcfg);
+    assert(xff_req.remote_ip[..] == "10.0.0.5");
+
+    // Cookie > 511B must NOT silently drop HttpOnly; Secure
+    var ck_resp = kboot_http::Response { .. };
+    var big_v: u8[>..] = [];
+    for _ in 505 { big_v.push('a'); }
+    kboot_http::resp_set_cookie(ck_resp, "sid", big_v[..], "/", 3600, true, true, "Strict");
+    assert(ck_resp.headers.len == 0);
+
+    // Vary exact token match & HEAD/204/304 wire serialization
+    var v_resp = kboot_http::Response { .. };
+    kboot_http::resp_append_vary(v_resp, "Accept-Encoding");
+    kboot_http::resp_append_vary(v_resp, "Accept");
+    assert(v_resp.headers[0].value[..] == "Accept-Encoding, Accept");
+    kboot_http::resp_json(v_resp, 200, "{\"ok\":1}");
+    var hw: u8[>..] = [];
+    kboot_http::append_response_wire_opts(v_resp, true, true, hw);
+    assert(find(hw[..], "Content-Length: 8\r\n") >= 0 && find(hw[..], "{\"ok\":1}") < 0);
+    var r204 = kboot_http::Response { .. };
+    kboot_http::resp_empty(r204, 204);
+    var w204: u8[>..] = [];
+    kboot_http::append_response_wire_opts(r204, true, false, w204);
+    assert(find(w204[..], "Content-Length:") < 0);
+
+    // Chunked decoder strictness: reject leading whitespace & malformed trailers
+    var ch_out: u8[>..] = [];
+    var ch_cons: i64 = 0;
+    assert(kboot_http::decode_chunked_status(" 5\r\nhello\r\n0\r\n\r\n", 1024, ch_out, ch_cons) == -1);
+    assert(kboot_http::decode_chunked_status("0\r\nNotAHeader\r\n\r\n", 1024, ch_out, ch_cons) == -1);
+
+    // Pass-3 regressions: multi-line XFF, request-line space smuggling, client extra_headers CRLF/bare-CR, resp_set_header framing/CT, literal param-like route match
+    var xff2 = kboot_http::Request { .. };
+    xff2.headers.push(kboot_http::HeaderKV { name: "X-Forwarded-For", value: "9.9.9.9" });
+    xff2.headers.push(kboot_http::HeaderKV { name: "X-Forwarded-For", value: "10.0.0.8" });
+    kboot_http::apply_trusted_proxy_ip(-1, xff2, tcfg);
+    assert(xff2.remote_ip[..] == "10.0.0.8");
+    assert(kboot_http::http_parse_head_fast_raw("GET /admin /public HTTP/1.1\r\nHost: x\r\n\r\n", pinfo) == -1);
+    assert(kboot_http::http_parse_head_fast_raw("GET / HTTP/2.0\r\nHost: x\r\n\r\n", pinfo) == -1);
+    var chdr: u8[>..] = [];
+    var cbody: u8[>..] = [];
+    assert(kboot_http::client_request("127.0.0.1", 1, "GET", "/", "", "\r\nX-Evil: 1", "", 50, chdr, cbody) == -1);
+    assert(kboot_http::client_request("127.0.0.1", 1, "GET", "/", "", "X-A: 1\rX-B: 2\r\n", "", 50, chdr, cbody) == -1);
+    var hdr_resp = kboot_http::Response { .. };
+    kboot_http::resp_set_header(hdr_resp, "Content-Length", "999");
+    kboot_http::resp_set_header(hdr_resp, "Transfer-Encoding", "chunked");
+    kboot_http::resp_set_header(hdr_resp, "Connection", "close");
+    kboot_http::resp_set_header(hdr_resp, "Content-Type", "text/plain; charset=utf-8");
+    assert(hdr_resp.headers.len == 0 && hdr_resp.content_type[..] == "text/plain; charset=utf-8");
+    var lit_param_req = kboot_http::Request { method: "GET", path: "/users/:id", .. };
+    assert(kboot_http::match_route("GET", "/users/:id", lit_param_req));
+    assert(kboot_http::req_param(lit_param_req, "id") == ":id");
+
+    // Pass-4 regressions: HTTP/1.1 mandatory single Host, multipart earliest separator (\n\n vs \r\n\r\n),
+    // resp_set_header tchar bypass, resp_set_cookie token name, Vary: Origin on non-wildcard CORS without Origin,
+    // multi-line req_cookie, 1xx suppresses Content-Length, Slowloris monotonic eviction
+    assert(kboot_http::http_parse_head_fast_raw("GET / HTTP/1.1\r\n\r\n", pinfo) == -1);
+    assert(kboot_http::http_parse_head_fast_raw("GET / HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\n\r\n", pinfo) == -1);
+    assert(kboot_http::http_parse_head_fast_raw("GET / HTTP/1.0\r\n\r\n", pinfo) == 1);
+    var mp_form = kboot_http::MultipartForm { .. };
+    let mp_raw = "--b\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\nContent-Type: text/plain\n\nContent-Disposition: form-data; name=\"f\"; filename=\"x.html\"\nContent-Type: text/html\r\n\r\n<svg/>\n--b--";
+    assert(kboot_http::parse_multipart("multipart/form-data; boundary=b", mp_raw, mp_form));
+    assert(mp_form.parts.len == 1 && mp_form.parts[0].filename[..] == "a.txt" && mp_form.parts[0].content_type[..] == "text/plain");
+    var sec_r = kboot_http::Response { .. };
+    kboot_http::resp_set_header(sec_r, "Transfer-Encoding ", "chunked");
+    kboot_http::resp_set_cookie(sec_r, "a=b", "1", "/", -1, true, true, "Lax");
+    assert(sec_r.headers.len == 0);
+    kboot_http::resp_apply_cors(sec_r, "", "https://app.example.com");
+    assert(sec_r.headers.len == 1 && sec_r.headers[0].name[..] == "Vary" && sec_r.headers[0].value[..] == "Origin");
+    var mc_req = kboot_http::Request { .. };
+    mc_req.headers.push(kboot_http::HeaderKV { name: "Cookie", value: "a=1" });
+    mc_req.headers.push(kboot_http::HeaderKV { name: "Cookie", value: "sid=xyz" });
+    assert(kboot_http::req_cookie(mc_req, "sid") == "xyz");
+    var r103 = kboot_http::Response { status: 103, .. };
+    var w103: u8[>..] = [];
+    kboot_http::append_response_wire_opts(r103, true, false, w103);
+    assert(find(w103[..], "Content-Length:") < 0);
+    // Slowloris monotonic clock eviction test: keepalive=5000ms, read_timeout=20ms, partial peer evicted within ~20ms
+    let r_sl = kboot_http::reactor_open_raw("127.0.0.1", 0, 0);
+    assert(r_sl != 0);
+    defer kboot_http::reactor_close(r_sl);
+    kboot_http::reactor_set_keepalive_timeout(r_sl, 5000);
+    kboot_http::reactor_set_read_timeout(r_sl, 20);
+    let sl_cli = net::connect_tcp("127.0.0.1", kboot_http::reactor_local_port(r_sl), 1000);
+    assert(sl_cli > 0);
+    defer net::close(sl_cli);
+    assert(net::write_all(sl_cli, "GET /"));
+    var sl_fds: i64[128] = [0; 128];
+    var sl_ev: i64[128] = [0; 128];
+    var got_sl_fd: i64 = -1;
+    for _ in 20 {
+        let nr = kboot_http::reactor_wait_raw(r_sl, 20, sl_fds, 128);
+        if nr > 0 { got_sl_fd = sl_fds[0]; break; }
+    }
+    assert(got_sl_fd > 0);
+    var sl_buf: u8[>..] = [];
+    let _ = kboot_http::fast_recv(got_sl_fd, sl_buf, 64);
+    kboot_http::reactor_mark_peer_partial(r_sl, got_sl_fd, 1);
+    var sl_evicted: i32 = 0;
+    for _ in 30 {
+        let _ = kboot_http::reactor_wait_raw(r_sl, 30, sl_fds, 128);
+        sl_evicted += kboot_http::reactor_take_evicted(r_sl, sl_ev);
+        if sl_evicted > 0 { break; }
+    }
+    assert(sl_evicted == 1);
+
+    // Wave-3 HTTP coverage: url_encode, resp_redirect, decode_chunked, mime types, bind_json/bind_form,
+    // dispatch_routes, fast_send_200_json, read_request_fast/write_response_fast/serve_step_fast/serve_step_pipe,
+    // RateLimiter O(1) ring-eviction & backward-shift hash delete (>8192 keys), and client_request 100/chunked/EOF/HEAD
+    var enc: u8[>..] = [];
+    kboot_http::url_encode("a b+c/d~_.-1", enc);
+    assert(enc[..] == "a%20b%2Bc%2Fd~_.-1");
+    var r_red = kboot_http::Response { .. };
+    kboot_http::resp_redirect(r_red, 302, "/login");
+    assert(r_red.status == 302);
+    var dec_c: u8[>..] = [];
+    var cons_c: i64 = 0;
+    assert(kboot_http::decode_chunked_consumed("5\r\nhello\r\n0\r\n\r\n", dec_c, cons_c) && dec_c[..] == "hello");
+    dec_c.clear();
+    assert(kboot_http::decode_chunked("4\r\ntest\r\n0\r\n\r\n", dec_c) && dec_c[..] == "test");
+
+    assert(kboot_http::mime_for_path("a.png") == "image/png");
+    assert(kboot_http::mime_for_path("a.jpg") == "image/jpeg");
+    assert(kboot_http::mime_for_path("a.webp") == "image/webp");
+    assert(kboot_http::mime_for_path("a.svg") == "image/svg+xml");
+    assert(kboot_http::mime_for_path("a.ico") == "image/x-icon");
+    assert(kboot_http::mime_for_path("a.pdf") == "application/pdf");
+    assert(kboot_http::mime_for_path("a.wasm") == "application/wasm");
+    assert(kboot_http::mime_for_path("a.txt") == "text/plain; charset=utf-8");
+    assert(kboot_http::mime_for_path("a.bin") == "application/octet-stream");
+
+    var bj_req = kboot_http::Request { body: "{\"name\":\"alice\",\"age\":30}", .. };
+    var bj_resp = kboot_http::Response { .. };
+    var bj_dto = BindDto { .. };
+    assert(kboot_http::bind_json(bj_req, bj_resp, bj_dto) && bj_dto.name[..] == "alice" && bj_dto.age == 30);
+    var bf_req = kboot_http::Request { body: "name=bob&age=25", .. };
+    var bf_dto = BindDto { .. };
+    assert(kboot_http::bind_form(bf_req, bf_dto) == 2 && bf_dto.name[..] == "bob" && bf_dto.age == 25);
+
+    var dctx = DummyCtx { .. };
+    var drq = kboot_http::Request { method: "GET", path: "/v1/ctx-ping", .. };
+    var drs = kboot_http::Response { .. };
+    assert(kboot_http::dispatch_routes(dctx, drq, drs) && dctx.tag == 1 && drs.status == 200);
+
+    // reactor_attach_raw + fast_send_200_json + read_request_fast + write_response_fast + serve_step_fast
+    let fl = net::listen_tcp("127.0.0.1", 0);
+    assert(fl > 0);
+    let r_att = kboot_http::reactor_attach_raw(fl, 0);
+    assert(r_att != 0);
+    kboot_http::reactor_close(r_att);
+
+    let fl2 = net::listen_tcp("127.0.0.1", 0);
+    defer net::close(fl2);
+    let fc1 = net::connect_tcp("127.0.0.1", net::local_port(fl2), 1000);
+    let fp1 = net::accept(fl2, 1000);
+    assert(net::write_all(fc1, "GET /items?a=1&b=2 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nAuthorization: Bearer tok99\r\nOrigin: https://app.example\r\nX-Request-Id: req-7\r\nCookie: sid=abc; theme=dark\r\n\r\n"));
+    var frq = kboot_http::Request { .. };
+    var fraw: u8[>..] = [];
+    var fka = false; var fov0: i64 = -1; var fov1: i64 = -1;
+    var fscfg = kboot_http::ServerConfig { keepalive_enabled: true, .. };
+    assert(net::poll_read(fp1, 500) > 0);
+    assert(kboot_http::read_request_fast(fp1, 65536, fraw, frq, fka, fov0, fov1) == 1);
+    assert(kboot_http::req_bearer(frq) == "tok99");
+    assert(kboot_http::req_header(frq, "Origin") == "https://app.example");
+    assert(kboot_http::req_header(frq, "X-Request-Id") == "req-7");
+    assert(kboot_http::req_cookie(frq, "theme") == "dark");
+    var qv_b: u8[>..] = [];
+    assert(kboot_http::req_query(frq, "b", qv_b) && qv_b[..] == "2");
+    // A split percent escape and a later parameter must survive both parsers.
+    // Reusing the same request must forget the previous long query.
+    var extended: u8[>..] = [];
+    extended.append("GET /items?q=");
+    for i in 508 { extended.push('x'); }
+    extended.append("%41&limit=27 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    for mode in 2 {
+        for pass in 2 {
+            if pass == 0 { assert(net::write_all(fc1,extended[..])); }
+            else { assert(net::write_all(fc1,"GET /items?q=s HTTP/1.1\r\nHost: localhost\r\n\r\n")); }
+            assert(net::poll_read(fp1,500)>0);
+            if mode == 0 { assert(kboot_http::read_request_fast(fp1,65536,fraw,frq,fka,fov0,fov1)==1); }
+            else { assert(kboot_http::read_request_buffered(fp1,65536,fraw,frq)==1); }
+            var term:u8[>..]=[];
+            var bound:u8[>..]=[];
+            assert(kboot_http::req_query(frq,"q",term));
+            let found_limit=kboot_http::req_query(frq,"limit",bound);
+            if pass == 0 {
+                assert(term.len==509 && term[508]=='A');
+                assert(found_limit && bound[..]=="27");
+            } else { assert(term[..]=="s" && !found_limit); }
+        }
+    }
+    var frs = kboot_http::Response { .. };
+    kboot_http::resp_json(frs, 200, "{\"fast\":true}");
+    var fw_buf: u8[>..] = [];
+    assert(kboot_http::write_response_fast(fp1, frs, true, fw_buf));
+    assert(kboot_http::fast_send_200_json(fp1, "{\"fast2\":true}", 0) == 1);
+    net::close(fp1); net::close(fc1);
+
+    // serve_step_fast + serve_step_pipe error paths (400 malformed, 413 oversized, 414 URI too long, Expect 100-continue)
+    let fc2 = net::connect_tcp("127.0.0.1", net::local_port(fl2), 1000);
+    let fp2 = net::accept(fl2, 1000);
+    assert(net::write_all(fc2, "POST /up HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nhi"));
+    assert(net::poll_read(fp2, 500) > 0);
+    var sf_raw: u8[>..] = []; var sf_wire: u8[>..] = []; var sf_rq = kboot_http::Request { .. }; var sf_rs = kboot_http::Response { .. };
+    assert(kboot_http::serve_step_fast(fp2, fscfg, sf_raw, sf_wire, sf_rq, sf_rs) { rq, rs =>
+        let _ = rq; kboot_http::resp_json(rs, 200, "{\"up\":true}");
+    } == 1);
+    net::close(fp2); net::close(fc2);
+
+    // 414 URI too long, 413 payload too large, 400 malformed through serve_step_pipe
+    var small_cfg = kboot_http::ServerConfig { max_body_bytes: 8, .. };
+    var p_wire: u8[>..] = [];
+    var p_pos: i64 = 0;
+    var p_buf400: u8[>..] = [];
+    p_buf400.append("BADREQUEST\r\n\r\n");
+    let fc_err = net::connect_tcp("127.0.0.1", net::local_port(fl2), 1000);
+    let fp_err = net::accept(fl2, 1000);
+    assert(kboot_http::serve_step_pipe(fp_err, small_cfg, p_buf400, p_pos, p_wire, sf_rq, sf_rs) { rq, rs => let _ = rq; let _ = rs; } == 0);
+    var err_got: u8[>..] = [];
+    let _ = net::read(fc_err, err_got, 256);
+    assert(find(err_got, "400 Bad Request") >= 0);
+    net::close(fp_err); net::close(fc_err);
+
+    let fc_err2 = net::connect_tcp("127.0.0.1", net::local_port(fl2), 1000);
+    let fp_err2 = net::accept(fl2, 1000);
+    p_wire.clear(); p_pos = 0;
+    var p_buf413: u8[>..] = [];
+    p_buf413.append("POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n");
+    assert(kboot_http::serve_step_pipe(fp_err2, small_cfg, p_buf413, p_pos, p_wire, sf_rq, sf_rs) { rq, rs => let _ = rq; let _ = rs; } == 0);
+    err_got.clear();
+    let _ = net::read(fc_err2, err_got, 256);
+    assert(find(err_got, "413 Payload Too Large") >= 0);
+    net::close(fp_err2); net::close(fc_err2);
+
+    let fc_err3 = net::connect_tcp("127.0.0.1", net::local_port(fl2), 1000);
+    let fp_err3 = net::accept(fl2, 1000);
+    p_wire.clear(); p_pos = 0;
+    var p_buf414: u8[>..] = [];
+    p_buf414.append("GET /");
+    for _ in 9000 { p_buf414.push('a'); }
+    p_buf414.append(" HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert(kboot_http::serve_step_pipe(fp_err3, small_cfg, p_buf414, p_pos, p_wire, sf_rq, sf_rs) { rq, rs => let _ = rq; let _ = rs; } == 0);
+    err_got.clear();
+    let _ = net::read(fc_err3, err_got, 256);
+    assert(find(err_got, "414 URI Too Long") >= 0);
+    net::close(fp_err3); net::close(fc_err3);
+
+    // RateLimiter stress: >8192 distinct keys exercises rl_evict_expired, O(1) evict_cursor ring eviction,
+    // rl_index_remove backward-shift hash deletion, and expired-window reset!
+    var rl_big = kboot_http::RateLimiter { .. };
+    for i in 8220 {
+        var rk: u8[>..] = [];
+        format(rk, "k", i);
+        let _, ok_r = kboot_http::rate_limit_allow(rl_big, rk[..], 5, 1000, 1000);
+        assert(ok_r);
+    }
+    assert(rl_big.buckets.len == 8192);
+    // Window reset on existing key + expired eviction on next wave
+    let _, ok_rst = kboot_http::rate_limit_allow(rl_big, "k8219", 5, 1000, 5000);
+    assert(ok_rst);
+    let _, ok_ev = kboot_http::rate_limit_allow(rl_big, "brand_new_after_expire", 5, 1000, 6000);
+    assert(ok_ev && rl_big.buckets.len < 8192);
+
+    // Wave-4 final HTTP polish: trust_proxy X-Forwarded-For on raw_hdrs, {rest...} wildcard route match,
+    // malformed chunked body on buffered & fast readers, and >64KB chunked response error
+    var tp_cfg = kboot_http::ServerConfig { trust_proxy: true, cors_origins: "https://app.example", keepalive_enabled: true, .. };
+    let fc_tp = net::connect_tcp("127.0.0.1", net::local_port(fl2), 1000);
+    let fp_tp = net::accept(fl2, 1000);
+    assert(net::write_all(fc_tp, "OPTIONS /v1/x HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://app.example\r\nX-Forwarded-For: 1.1.1.1, 2.2.2.2\r\n\r\n"));
+    assert(net::poll_read(fp_tp, 500) > 0);
+    var tp_raw: u8[>..] = []; var tp_wire: u8[>..] = []; var tp_rq = kboot_http::Request { .. }; var tp_rs = kboot_http::Response { .. };
+    assert(kboot_http::serve_step_fast(fp_tp, tp_cfg, tp_raw, tp_wire, tp_rq, tp_rs) { rq, rs => let _ = rq; let _ = rs; } == 1);
+    assert(tp_rq.remote_ip[..] == "2.2.2.2");
+    net::close(fp_tp); net::close(fc_tp);
+
+    // Malformed chunked body through serve_step_pipe & read_request_buffered
+    let fc_bc = net::connect_tcp("127.0.0.1", net::local_port(fl2), 1000);
+    let fp_bc = net::accept(fl2, 1000);
+    var bc_buf: u8[>..] = [];
+    bc_buf.append("POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n");
+    var bc_pos: i64 = 0; var bc_wire: u8[>..] = [];
+    assert(kboot_http::serve_step_pipe(fp_bc, fscfg, bc_buf, bc_pos, bc_wire, tp_rq, tp_rs) { rq, rs => let _ = rq; let _ = rs; } == 0);
+    net::close(fp_bc); net::close(fc_bc);
+
+    let fc_bc2 = net::connect_tcp("127.0.0.1", net::local_port(fl2), 1000);
+    let fp_bc2 = net::accept(fl2, 1000);
+    var bc_buf2: u8[>..] = [];
+    bc_buf2.append("POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n");
+    assert(kboot_http::read_request_buffered(fp_bc2, 65536, bc_buf2, tp_rq) < 0);
+    net::close(fp_bc2); net::close(fc_bc2);
+
+    // {rest...} catch-all wildcard route syntax (lines 2085-2097) + :param empty segment rejection
+    var wc_req = kboot_http::Request { method: "GET", path: "/files/ws1/a/b/c.txt", .. };
+    assert(kboot_http::match_route("GET", "/files/{ws}/{rest...}", wc_req));
+    assert(kboot_http::req_param(wc_req, "ws") == "ws1" && kboot_http::req_param(wc_req, "rest") == "a/b/c.txt");
+    var emp_req = kboot_http::Request { method: "GET", path: "/u//profile", .. };
+    assert(!kboot_http::match_route("GET", "/u/:id/profile", emp_req));
+
+    // Pass-5 regressions: req_cookie scans 2nd+ Cookie header on raw_hdrs fast path, sse_begin does not set
+    // resp.streamed on write failure, and serve_step_pipe_ex emits 100 Continue at most once across EAGAIN wakeups
+    var ck_req = kboot_http::Request { .. };
+    ck_req.raw_hdrs.append("Host: x\r\nCookie: a=1\r\nCookie: b=2; sid=xyz99\r\n");
+    assert(kboot_http::req_cookie(ck_req, "a") == "1" && kboot_http::req_cookie(ck_req, "sid") == "xyz99");
+
+    var sse_fail_resp = kboot_http::Response { .. };
+    assert(!kboot_http::sse_begin(-1, "", "*", sse_fail_resp));
+    assert(!sse_fail_resp.streamed && !sse_fail_resp.handled);
+
+    let fc_100 = net::connect_tcp("127.0.0.1", net::local_port(fl2), 1000);
+    let fp_100 = net::accept(fl2, 1000);
+    assert(net::write_all(fc_100, "POST /up HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 10\r\n\r\n"));
+    assert(net::poll_read(fp_100, 500) > 0);
+    var b100: u8[>..] = []; var p100: i64 = 0; var w100: u8[>..] = []; var s100 = false;
+    w100.append("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    assert(kboot_http::serve_step_pipe_ex(fp_100, fscfg, b100, p100, w100, tp_rq, tp_rs, s100) { rq, rs => let _ = rq; let _ = rs; } == 2);
+    assert(s100 && w100.len == 0); // prior pipelined response flushed BEFORE 100 Continue!
+    assert(net::write_all(fc_100, "hello"));
+    assert(net::poll_read(fp_100, 500) > 0);
+    assert(kboot_http::serve_step_pipe_ex(fp_100, fscfg, b100, p100, w100, tp_rq, tp_rs, s100) { rq, rs => let _ = rq; let _ = rs; } == 2);
+    assert(net::write_all(fc_100, "world"));
+    assert(net::poll_read(fp_100, 500) > 0);
+    assert(kboot_http::serve_step_pipe_ex(fp_100, fscfg, b100, p100, w100, tp_rq, tp_rs, s100) { rq, rs =>
+        kboot_http::resp_text(rs, 200, rq.body[..]);
+    } == 1);
+    assert(!s100);
+    net::close(fp_100);
+    var out100: u8[>..] = [];
+    loop { let n = net::read(fc_100, out100, 4096); if n <= 0 { break; } }
+    net::close(fc_100);
+    let pos_ok = find(out100, "200 OK");
+    let pos_100 = find(out100, "100 Continue");
+    assert(pos_ok >= 0 && pos_100 > pos_ok);
+    assert(find(out100[pos_100 + 12..], "100 Continue") < 0); // strictly at most ONE 100 Continue!
+    assert(find(out100, "helloworld") >= 0);
+
+    // Fluent UFCS Response chaining E2E verification
+    var fl_resp = kboot_http::Response { .. };
+    fl_resp.reset()
+        .header("X-Req", "r1")
+        .vary("Accept-Encoding")
+        .security_headers()
+        .cookie("sid", "tok1", "/", 3600, true, true, "Lax")
+        .json(201, "{\"created\":true}");
+    assert(fl_resp.status == 201 && fl_resp.handled && fl_resp.body[..] == "{\"created\":true}");
+    assert(fl_resp.text(200, "hi").body[..] == "hi");
+    assert(fl_resp.html(200, "<b>ok</b>").content_type[..] == "text/html; charset=utf-8");
+    assert(fl_resp.bytes(200, "application/octet-stream", "raw").body[..] == "raw");
+    assert(fl_resp.empty(204).status == 204 && fl_resp.body.len == 0);
+    assert(fl_resp.redirect(302, "/next").status == 302);
+    assert(fl_resp.error(kboot_ddd::err_not_found("item", "missing")).status == 404);
+    assert(fl_resp.cors("https://app.k.dev", "*").method_not_allowed("GET, POST").status == 405);
+    let fl_dto = kboot_ddd::SpecResult { satisfied: true, reason: "ok" };
+    assert(fl_resp.json_struct(200, fl_dto).status == 200 && find(fl_resp.body, "\"satisfied\":true") >= 0);
+
+    var fl_req = kboot_http::Request { .. };
+    fl_req.reset();
+    fl_req.query = "page=3&bad=xyz";
+    fl_req.params.push(kboot_http::ParamKV { name: "id", value: "ord_7" });
+    fl_req.raw_hdrs.append("Authorization: Bearer tok_abc\r\nX-Dup: v1\r\nX-Dup: v2\r\nCookie: sid=s9\r\n");
+    assert(fl_req.header("X-Dup") == "v1" && fl_req.header_last("X-Dup") == "v2");
+    assert(fl_req.bearer() == "tok_abc" && fl_req.cookie("sid") == "s9" && fl_req.param("id") == "ord_7");
+    var qtmp: u8[>..] = [];
+    assert(fl_req.query_param("page", qtmp) && qtmp[..] == "3");
+    assert(fl_req.query_int("page", 1) == 3 && fl_req.query_int("bad", 9) == 9 && fl_req.query_int("miss", 5) == 5);
+
+    var fl_rl = kboot_http::RateLimiter { .. };
+    let rem_fl, ok_fl = fl_rl.allow("ip:1", 2, 1000, 100);
+    assert(ok_fl && rem_fl == 1);
 
     print("kboot_http tests passed");
 }
