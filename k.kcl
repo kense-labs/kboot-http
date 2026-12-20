@@ -7,9 +7,9 @@ package {
 }
 toolchain { version = ">=0.8.3" }
 dependencies {
-    kboot_ddd = { path = "../kboot-ddd" }
-    kboot_config = { path = "../kboot-config" }
-    kboot_validation = { path = "../kboot-validation" }
+    kboot_ddd = { git = "kense-labs/kboot-ddd" ref = "main" }
+    kboot_config = { git = "kense-labs/kboot-config" ref = "main" }
+    kboot_validation = { git = "kense-labs/kboot-validation" ref = "main" }
 }
 dev_dependencies {}
 build { entry = "kboot_http.k" output = "build" }
