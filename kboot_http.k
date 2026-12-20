@@ -5677,3 +5677,163 @@ async fn client_call_async(call: AsyncHttpCall) -> AsyncResponse {
     async_copy_fixed(resp.body[..], resp.body_len, rb[..]);
     return resp;
 }
+
+// Async TCP read/write wrappers for sub-packages without direct `import net;`.
+async fn tcp_read_async(sock: i64, out: u8[>..]&, max_bytes: i64, timeout_ms: i32) -> i64 {
+    return await net::read_async(sock, out, max_bytes, timeout_ms);
+}
+
+async fn tcp_write_async(sock: i64, data: const u8[:], timeout_ms: i32) -> i64 {
+    return await net::write_async(sock, data, timeout_ms);
+}
+
+// Disposable ReactorGuard (`using var r = kboot_http::reactor_open_using(...);`).
+struct ReactorGuard {
+    rh: u64 = 0,
+}
+
+fn reactor_guard_wrap(rh: u64) -> ReactorGuard {
+    return ReactorGuard { rh: rh };
+}
+
+fn reactor_open_using(host: const u8[:], port: i32, reuse_port: i32 = 0) -> ReactorGuard {
+    return ReactorGuard { rh: reactor_open_raw(host, port, reuse_port) };
+}
+
+fn dispose(r: ReactorGuard&) {
+    if r.rh != 0 {
+        reactor_close(r.rh);
+        r.rh = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Async-First HTTP Server Handle with Graceful Shutdown Drain
+// (Formally verified by specs/tla/AsyncServerShutdownDrain.tla)
+// Heap layout (4 x i64 = 32 bytes):
+//   0: listen_fd, 8: draining (0/1), 16: active_conns, 24: closed (0/1)
+// ---------------------------------------------------------------------------
+
+struct AsyncServerHandle {
+    ptr: u64 = 0,
+}
+
+fn async_server_open_using(host: const u8[:], port: i32) -> AsyncServerHandle {
+    let fd = net::listen_tcp(host, port);
+    if fd <= 0 { return AsyncServerHandle { ptr: 0 }; }
+    let p = ffi::alloc(32);
+    if p == 0 {
+        net::close(fd);
+        return AsyncServerHandle { ptr: 0 };
+    }
+    ffi::atomic_store_i64(p + 0, fd);
+    ffi::atomic_store_i64(p + 8, 0);
+    ffi::atomic_store_i64(p + 16, 0);
+    ffi::atomic_store_i64(p + 24, 0);
+    return AsyncServerHandle { ptr: p };
+}
+
+fn async_server_valid(s: AsyncServerHandle) -> bool {
+    return s.ptr != 0 && ffi::atomic_load_i64(s.ptr + 0) > 0;
+}
+
+fn async_server_port(s: AsyncServerHandle) -> i32 {
+    if s.ptr == 0 { return 0; }
+    let fd = ffi::atomic_load_i64(s.ptr + 0);
+    if fd <= 0 { return 0; }
+    return net::local_port(fd);
+}
+
+fn async_server_is_draining(s: AsyncServerHandle) -> bool {
+    return s.ptr == 0 || ffi::atomic_load_i64(s.ptr + 8) != 0;
+}
+
+fn async_server_active_conns(s: AsyncServerHandle) -> i64 {
+    if s.ptr == 0 { return 0; }
+    return ffi::atomic_load_i64(s.ptr + 16);
+}
+
+fn async_server_begin_drain(s: AsyncServerHandle) {
+    if s.ptr != 0 {
+        ffi::atomic_store_i64(s.ptr + 8, 1);
+    }
+}
+
+async fn async_server_wait_drained(s: AsyncServerHandle, timeout_ms: i64 = 3000) -> bool {
+    if s.ptr == 0 { return true; }
+    let deadline = kboot_ddd::now_ms() + (if timeout_ms > 0 { timeout_ms } else { 3000 });
+    while ffi::atomic_load_i64(s.ptr + 16) > 0 {
+        if kboot_ddd::now_ms() >= deadline { return false; }
+        let _ = await delay_ms(5);
+    }
+    return true;
+}
+
+fn dispose(s: AsyncServerHandle&) {
+    if s.ptr != 0 {
+        ffi::atomic_store_i64(s.ptr + 8, 1);
+        if ffi::atomic_cas_i64(s.ptr + 24, 0, 1) {
+            let fd = ffi::atomic_load_i64(s.ptr + 0);
+            if fd > 0 {
+                net::close(fd);
+                ffi::atomic_store_i64(s.ptr + 0, -1);
+            }
+            ffi::free(s.ptr);
+        }
+        s.ptr = 0;
+    }
+}
+
+// Disposable per-connection lease (`using var peer = await async_server_accept_lease_async(srv, 100);`).
+// Guarantees socket close AND `active_conns -= 1` on normal exit, error, or mid-await cancellation!
+struct AsyncPeerLease {
+    srv: AsyncServerHandle = AsyncServerHandle { ptr: 0 },
+    fd: i64 = -1,
+    active: bool = false,
+}
+
+fn async_peer_valid(p: const AsyncPeerLease&) -> bool {
+    return p.active && p.fd > 0;
+}
+
+fn dispose(p: AsyncPeerLease&) {
+    if p.fd > 0 {
+        net::close(p.fd);
+        p.fd = -1;
+    }
+    if p.active {
+        p.active = false;
+        if p.srv.ptr != 0 {
+            let _ = ffi::atomic_add_i64(p.srv.ptr + 16, -1);
+        }
+    }
+}
+
+async fn async_server_accept_lease_async(s: AsyncServerHandle, timeout_ms: i32 = 100) -> AsyncPeerLease {
+    if s.ptr == 0 || ffi::atomic_load_i64(s.ptr + 8) != 0 {
+        return AsyncPeerLease { .. };
+    }
+    let lfd = ffi::atomic_load_i64(s.ptr + 0);
+    if lfd <= 0 { return AsyncPeerLease { .. }; }
+    let peer = await net::accept_async(lfd, timeout_ms);
+    if peer <= 0 { return AsyncPeerLease { .. }; }
+    if ffi::atomic_load_i64(s.ptr + 8) != 0 {
+        net::close(peer);
+        return AsyncPeerLease { .. };
+    }
+    let _ = ffi::atomic_add_i64(s.ptr + 16, 1);
+    return AsyncPeerLease { srv: s, fd: peer, active: true };
+}
+
+fn async_resp_append_header(resp: AsyncResponse&, line: const u8[:]) {
+    var cur: u8[>..] = [];
+    if resp.extra_headers_len > 0 { cur.append(resp.extra_headers[..resp.extra_headers_len]); }
+    cur.append(line);
+    if !ends_with(line, "\r\n") { cur.append("\r\n"); }
+    async_copy_fixed(resp.extra_headers[..], resp.extra_headers_len, cur[..]);
+}
+
+fn async_resp_security_headers(resp: AsyncResponse&) {
+    async_resp_append_header(resp, "X-Content-Type-Options: nosniff");
+    async_resp_append_header(resp, "X-Frame-Options: DENY");
+}
