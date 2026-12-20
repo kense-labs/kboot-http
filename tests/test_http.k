@@ -620,5 +620,72 @@ fn main() {
     let rem_fl, ok_fl = fl_rl.allow("ip:1", 2, 1000, 100);
     assert(ok_fl && rem_fl == 1);
 
+    // Kense OS ProjectScope headers + W3C traceparent extraction & response echoing
+    var treq = kboot_http::Request { .. };
+    treq.raw_hdrs.append("X-Kense-Org: orgA\r\nX-Kense-Project: hub\r\nX-Kense-Actor: alice\r\nX-Kense-Policy-Epoch: 5\r\nIdempotency-Key: ik_1\r\ntraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n");
+    var tscope = kboot_ddd::ProjectScope { .. };
+    assert(kboot_http::req_extract_project_scope(treq, tscope).is_ok());
+    assert(tscope.org_id[..] == "orgA" && tscope.project_id[..] == "hub" && tscope.policy_epoch == 5 && tscope.request_id.len > 0);
+    var tctx = kboot_http::TraceContext { .. };
+    assert(kboot_http::req_extract_traceparent(treq, tctx));
+    assert(tctx.trace_id[..] == "4bf92f3577b34da6a3ce929d0e0e4736" && tctx.parent_span_id[..] == "00f067aa0ba902b7" && tctx.span_id.len == 16 && tctx.sampled);
+
+    var tresp = kboot_http::Response { .. };
+    kboot_http::resp_set_project_headers(tresp, tscope);
+    kboot_http::resp_set_traceparent(tresp, tctx);
+    assert(tresp.headers.len >= 5);
+
+    var bad_treq = kboot_http::Request { .. };
+    bad_treq.raw_hdrs.append("X-Kense-Org: ../bad\r\nX-Kense-Project: hub\r\n");
+    assert(kboot_http::req_extract_project_scope(bad_treq, tscope).is_err());
+    assert(!kboot_http::req_extract_traceparent(bad_treq, tctx) && tctx.trace_id.len == 32);
+
+    // Pure-K RFC 8446 TLS 1.3 PKI + Double-Buffered TlsCertStore + Ops Endpoints
+    var ca_c: u8[>..] = []; var ca_k: u8[>..] = [];
+    var s1_c: u8[>..] = []; var s1_k: u8[>..] = [];
+    assert(kboot_http::tls_generate_self_signed_pki("localhost", "KenseOS", 3600, ca_c, ca_k, s1_c, s1_k));
+    var c1_c: u8[>..] = []; var c1_k: u8[>..] = [];
+    assert(kboot_http::tls_issue_client_cert("svc-a", "KenseOS", ca_c[..], ca_k[..], 3600, c1_c, c1_k));
+    // Mismatched cert/key must fail closed at init
+    var bad_store = kboot_http::tls_store_init(s1_c[..], c1_k[..], ca_c[..]);
+    assert(bad_store.ptr == 0);
+    var store = kboot_http::tls_store_init(s1_c[..], s1_k[..], ca_c[..]);
+    assert(store.ptr != 0 && kboot_http::tls_store_gen(store) == 1);
+    // Invalid rotation preserves active slot and generation 1
+    assert(!kboot_http::tls_store_rotate(store, s1_c[..], c1_k[..], ca_c[..]));
+    assert(kboot_http::tls_store_gen(store) == 1);
+    // Valid rotation swaps inactive slot and bumps generation to 2
+    var s2_c: u8[>..] = []; var s2_k: u8[>..] = [];
+    assert(kboot_http::tls_issue_client_cert("localhost", "KenseOS", ca_c[..], ca_k[..], 3600, s2_c, s2_k));
+    assert(kboot_http::tls_store_rotate(store, s2_c[..], s2_k[..], ca_c[..]));
+    var snap_c: u8[>..] = []; var snap_k: u8[>..] = []; var snap_ca: u8[>..] = []; var snap_g: i64 = 0;
+    assert(kboot_http::tls_store_snapshot(store, snap_c, snap_k, snap_ca, snap_g));
+    assert(snap_g == 2 && snap_c[..] == s2_c[..] && snap_k[..] == s2_k[..]);
+    kboot_http::tls_store_free(store);
+    assert(store.ptr == 0);
+
+    // Ops endpoints (/healthz, /readyz, /metrics, /_kboot/diagnostics)
+    var ocfg = kboot_config::Config { .. };
+    kboot_config::config_set(ocfg, "app.env", "prod");
+    kboot_config::config_set(ocfg, "db.password", "super-secret-42");
+    var omet = kboot_config::Metrics { .. };
+    kboot_config::metric_inc(omet, "http_requests_total", 7);
+    var oreq = kboot_http::Request { path: "/healthz", .. };
+    var oresp = kboot_http::Response { .. };
+    assert(kboot_http::handle_ops_endpoint(oreq, oresp, "khub", "1.0.0", true, "ops-tok", ocfg, omet));
+    assert(oresp.status == 200 && find(oresp.body[..], "\"status\":\"ok\"") >= 0);
+    oreq.path = "/readyz";
+    assert(kboot_http::handle_ops_endpoint(oreq, oresp, "khub", "1.0.0", false, "ops-tok", ocfg, omet));
+    assert(oresp.status == 503);
+    oreq.path = "/metrics";
+    assert(kboot_http::handle_ops_endpoint(oreq, oresp, "khub", "1.0.0", true, "ops-tok", ocfg, omet));
+    assert(oresp.status == 200 && find(oresp.body[..], "http_requests_total") >= 0);
+    oreq.path = "/_kboot/diagnostics";
+    assert(kboot_http::handle_ops_endpoint(oreq, oresp, "khub", "1.0.0", true, "", ocfg, omet) && oresp.status == 403);
+    assert(kboot_http::handle_ops_endpoint(oreq, oresp, "khub", "1.0.0", true, "ops-tok", ocfg, omet) && oresp.status == 401);
+    oreq.raw_hdrs.append("Authorization: Bearer ops-tok\r\n");
+    assert(kboot_http::handle_ops_endpoint(oreq, oresp, "khub", "1.0.0", true, "ops-tok", ocfg, omet));
+    assert(oresp.status == 200 && find(oresp.body[..], "[REDACTED]") >= 0 && find(oresp.body[..], "super-secret-42") < 0);
+
     print("kboot_http tests passed");
 }

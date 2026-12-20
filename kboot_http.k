@@ -8,6 +8,8 @@ import os;
 import ffi;
 import net;
 import json;
+import crypto;
+import tls;
 import kboot_ddd;
 import kboot_config;
 import kboot_validation;
@@ -4116,4 +4118,616 @@ fn openapi_json(title: const u8[:], version: const u8[:], out: u8[>..]&) {
         out.push('}');
     }
     out.append("}}");
+}
+
+// ---------------------------------------------------------------------------
+// Kense OS Tenant Scope Headers, W3C Trace Context (traceparent) & Streaming SSE
+// ---------------------------------------------------------------------------
+
+struct TraceContext {
+    trace_id: u8[..32] = "",
+    span_id: u8[..16] = "",
+    parent_span_id: u8[..16] = "",
+    sampled: bool = true,
+}
+
+fn http_is_lower_hex(s: const u8[:]) -> bool {
+    if s.len == 0 { return false; }
+    var all_zero = true;
+    for i in s.len {
+        let c = s[i];
+        let is_h = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if !is_h { return false; }
+        if c != '0' { all_zero = false; }
+    }
+    return !all_zero;
+}
+
+fn http_random_hex(n_bytes: i64, out: u8[>..]&) {
+    let lut = "0123456789abcdef";
+    var raw: u8[32] = [0; 32];
+    let take = if n_bytes > 32 { 32 } else if n_bytes < 1 { 1 } else { n_bytes };
+    if !random_bytes(raw[..take]) {
+        let t = time_ns() as u64;
+        for i in take { raw[i] = (((t >> ((i % 8) * 8)) ^ ((i * 131 + 17) as u64)) & 0xff) as! u8; }
+    }
+    for i in take {
+        let b = raw[i];
+        out.push(lut[(b >> 4) & 0x0f]);
+        out.push(lut[b & 0x0f]);
+    }
+}
+
+// Parse W3C Trace Context (`traceparent: 00-<32hex>-<16hex>-<2hex>`) or mint a fresh trace/span.
+fn req_extract_traceparent(req: const Request&, ctx_out: TraceContext&) -> bool {
+    let hdr = trim(req_header(req, "traceparent"));
+    var child_span: u8[>..] = [];
+    http_random_hex(8, child_span);
+    if hdr.len == 55 && hdr[0] == '0' && hdr[1] == '0' && hdr[2] == '-' &&
+       hdr[35] == '-' && hdr[52] == '-' {
+        let tid = hdr[3..35];
+        let psid = hdr[36..52];
+        let flg = hdr[53..55];
+        if http_is_lower_hex(tid) && http_is_lower_hex(psid) &&
+           ((flg[0] >= '0' && flg[0] <= '9') || (flg[0] >= 'a' && flg[0] <= 'f')) &&
+           ((flg[1] >= '0' && flg[1] <= '9') || (flg[1] >= 'a' && flg[1] <= 'f')) {
+            let f_lo = if flg[1] >= 'a' { (flg[1] - 'a' + 10) as i64 } else { (flg[1] - '0') as i64 };
+            ctx_out = TraceContext {
+                trace_id: kboot_ddd::clip(tid, 32),
+                span_id: kboot_ddd::clip(child_span[..], 16),
+                parent_span_id: kboot_ddd::clip(psid, 16),
+                sampled: (f_lo & 1) != 0,
+            };
+            return true;
+        }
+    }
+    var fresh_tid: u8[>..] = [];
+    http_random_hex(16, fresh_tid);
+    ctx_out = TraceContext {
+        trace_id: kboot_ddd::clip(fresh_tid[..], 32),
+        span_id: kboot_ddd::clip(child_span[..], 16),
+        parent_span_id: "",
+        sampled: true,
+    };
+    return false;
+}
+
+fn traceparent_format(ctx: const TraceContext&, out: u8[>..]&) {
+    out.append("00-");
+    out.append(ctx.trace_id[..]);
+    out.push('-');
+    out.append(ctx.span_id[..]);
+    out.append(if ctx.sampled { "-01" } else { "-00" });
+}
+
+fn resp_set_traceparent(resp: Response&, ctx: const TraceContext&) {
+    var val: u8[>..] = [];
+    traceparent_format(ctx, val);
+    resp_set_header(resp, "traceparent", val[..]);
+}
+
+// Extract and validate Kense OS tenant headers (`X-Kense-Org`, `X-Kense-Project`, `X-Kense-Actor`,
+// `X-Kense-Policy-Epoch`, `X-Request-Id`, `Idempotency-Key`) for strict project isolation.
+fn req_extract_project_scope(req: const Request&, scope_out: kboot_ddd::ProjectScope&) -> kboot_ddd::DomainError {
+    let org = trim(req_header(req, "X-Kense-Org"));
+    let proj = trim(req_header(req, "X-Kense-Project"));
+    let actor = trim(req_header(req, "X-Kense-Actor"));
+    let epoch_s = trim(req_header(req, "X-Kense-Policy-Epoch"));
+    let hdr_rid = trim(req_header(req, "X-Request-Id"));
+    let idem = trim(req_header(req, "Idempotency-Key"));
+
+    var epoch: i64 = 0;
+    if epoch_s.len > 0 {
+        let parsed, ok = parse_int(epoch_s, 10);
+        if !ok || parsed < 0 {
+            return kboot_ddd::err_validation("X-Kense-Policy-Epoch", "policy epoch must be a non-negative integer");
+        }
+        epoch = parsed;
+    }
+
+    var rid_buf: u8[>..] = [];
+    if hdr_rid.len > 0 {
+        rid_buf.append(hdr_rid);
+    } else {
+        let eid = kboot_ddd::entity_id_new("req");
+        rid_buf.append(eid.raw[..]);
+    }
+
+    let s = kboot_ddd::project_scope_new(org, proj, actor, epoch, rid_buf[..], idem);
+    let ve = kboot_ddd::project_scope_validate(s);
+    if kboot_ddd::is_err(ve) { return ve; }
+    scope_out = s;
+    return kboot_ddd::ok_err();
+}
+
+fn resp_set_project_headers(resp: Response&, scope: const kboot_ddd::ProjectScope&) {
+    resp_set_header(resp, "X-Kense-Org", scope.org_id[..]);
+    resp_set_header(resp, "X-Kense-Project", scope.project_id[..]);
+    var ep: u8[>..] = [];
+    format(ep, scope.policy_epoch);
+    resp_set_header(resp, "X-Kense-Policy-Epoch", ep[..]);
+    if scope.request_id.len > 0 {
+        resp_set_header(resp, "X-Request-Id", scope.request_id[..]);
+    }
+}
+
+// Send an SSE event with an explicit event ID (for STK-20 cursor-resumable Last-Event-ID streams).
+fn sse_send_with_id(sock: i64, event_id: const u8[:], event_name: const u8[:], data: const u8[:]) -> bool {
+    var frame: u8[>..] = [];
+    if event_id.len > 0 {
+        frame.append("id: ");
+        frame.append(event_id);
+        frame.push('\n');
+    }
+    if event_name.len > 0 {
+        frame.append("event: ");
+        frame.append(event_name);
+        frame.push('\n');
+    }
+    var pos: i64 = 0;
+    while pos <= data.len {
+        let nl = find(data[pos..], "\n");
+        let end = if nl < 0 { data.len } else { pos + nl };
+        frame.append("data: ");
+        frame.append(data[pos..end]);
+        frame.push('\n');
+        if nl < 0 { break; }
+        pos = end + 1;
+    }
+    frame.push('\n');
+    return net::write_all(sock, frame[..]);
+}
+
+// ---------------------------------------------------------------------------
+// Pure-K RFC 8446 TLS 1.3 + mTLS Server/Client & Double-Buffered Live Cert Store
+// (Formally verified by specs/tla/TlsCertRotation.tla)
+// ---------------------------------------------------------------------------
+
+const TLS_SLOT_CERT_MAX: i64 = 2048;
+const TLS_SLOT_KEY_MAX:  i64 = 128;
+const TLS_SLOT_CA_MAX:   i64 = 2048;
+const TLS_SLOT_STRIDE:   i64 = 4248; // 24 (3*i64 lens) + 2048 + 128 + 2048
+const TLS_STORE_BYTES:   i64 = 8520; // 24 (mu, active, gen) + 2 * 4248
+
+struct TlsCertStore {
+    ptr: u64 = 0,
+}
+
+// Generate an ephemeral self-signed P-256 CA + Leaf X.509v3 certificate pair (DER + 121B SEC1 key).
+fn tls_generate_self_signed_pki(cn: const u8[:], org: const u8[:], valid_sec: i64,
+                                ca_cert_der: u8[>..]&, ca_key_sec1: u8[>..]&,
+                                srv_cert_der: u8[>..]&, srv_key_sec1: u8[>..]&) -> bool {
+    ca_cert_der.clear(); ca_key_sec1.clear();
+    srv_cert_der.clear(); srv_key_sec1.clear();
+    let now_s = kboot_ddd::now_ms() / 1000;
+    let nb = now_s - 60;
+    let na = now_s + (if valid_sec > 60 { valid_sec } else { 86400 });
+
+    var ca_k: u8[121] = [0; 121];
+    if !crypto::p256_keygen_sec1(ca_k[..]) { return false; }
+    if !tls::x509_create_cert_p256("kboot-root-ca", org, "kboot-root-ca", org,
+                                   ca_k[56..121], ca_k[..], true, nb, na, ca_cert_der) {
+        return false;
+    }
+    ca_key_sec1.append(ca_k[..]);
+
+    var srv_k: u8[121] = [0; 121];
+    if !crypto::p256_keygen_sec1(srv_k[..]) { return false; }
+    if !tls::x509_create_cert_p256(cn, org, "kboot-root-ca", org,
+                                   srv_k[56..121], ca_k[..], false, nb, na, srv_cert_der) {
+        return false;
+    }
+    srv_key_sec1.append(srv_k[..]);
+    return true;
+}
+
+// Issue a P-256 mTLS client leaf certificate signed by `ca_key_sec1` / `ca_cert_der`.
+fn tls_issue_client_cert(client_cn: const u8[:], client_org: const u8[:],
+                         ca_cert_der: const u8[:], ca_key_sec1: const u8[:], valid_sec: i64,
+                         cli_cert_der: u8[>..]&, cli_key_sec1: u8[>..]&) -> bool {
+    cli_cert_der.clear(); cli_key_sec1.clear();
+    if ca_cert_der.len < 64 || ca_key_sec1.len != 121 { return false; }
+    var t0: i64 = 0; var t1: i64 = 0;
+    var sig: u8[>..] = []; var pubk: u8[>..] = []; var ser: u8[>..] = [];
+    var issuer_cn: u8[>..] = []; var issuer_org: u8[>..] = [];
+    if !tls::x509_parse_p256(ca_cert_der, t0, t1, sig, pubk, ser, issuer_cn, issuer_org) {
+        return false;
+    }
+    var ck: u8[121] = [0; 121];
+    if !crypto::p256_keygen_sec1(ck[..]) { return false; }
+    let now_s = kboot_ddd::now_ms() / 1000;
+    let nb = now_s - 60;
+    let na = now_s + (if valid_sec > 60 { valid_sec } else { 86400 });
+    if !tls::x509_create_cert_p256(client_cn, client_org, issuer_cn[..], issuer_org[..],
+                                   ck[56..121], ca_key_sec1, false, nb, na, cli_cert_der) {
+        return false;
+    }
+    cli_key_sec1.append(ck[..]);
+    return true;
+}
+
+// Cryptographically validate that `cert_der` matches `key_sec1` (and optional `ca_der` parses cleanly).
+fn tls_validate_pair(cert_der: const u8[:], key_sec1: const u8[:], ca_der: const u8[:]) -> bool {
+    if cert_der.len < 64 || cert_der.len > TLS_SLOT_CERT_MAX || key_sec1.len != 121 || ca_der.len > TLS_SLOT_CA_MAX {
+        return false;
+    }
+    var t0: i64 = 0; var t1: i64 = 0;
+    var sig: u8[>..] = []; var cert_pub: u8[>..] = []; var ser: u8[>..] = [];
+    var cn: u8[>..] = []; var org: u8[>..] = [];
+    if !tls::x509_parse_p256(cert_der, t0, t1, sig, cert_pub, ser, cn, org) || cert_pub.len != 65 {
+        return false;
+    }
+    var derived: u8[65] = [0; 65];
+    if !crypto::p256_public_from_secret(key_sec1[7..39], derived[..]) {
+        return false;
+    }
+    if derived[..] != cert_pub[..] || derived[..] != key_sec1[56..121] {
+        return false;
+    }
+    if ca_der.len > 0 {
+        var ct0: i64 = 0; var ct1: i64 = 0;
+        var csig: u8[>..] = []; var cpub: u8[>..] = []; var cser: u8[>..] = [];
+        var ccn: u8[>..] = []; var corg: u8[>..] = [];
+        if !tls::x509_parse_p256(ca_der, ct0, ct1, csig, cpub, cser, ccn, corg) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn tls_slot_base(store_ptr: u64, slot_idx: i64) -> u64 {
+    return store_ptr + 24 + ((slot_idx as u64) * (TLS_SLOT_STRIDE as u64));
+}
+
+fn tls_write_slot(store_ptr: u64, slot_idx: i64,
+                  cert_der: const u8[:], key_sec1: const u8[:], ca_der: const u8[:]) {
+    let base = tls_slot_base(store_ptr, slot_idx);
+    ffi::store_i64(base + 0, cert_der.len);
+    ffi::store_i64(base + 8, key_sec1.len);
+    ffi::store_i64(base + 16, ca_der.len);
+    let _ = ffi::write_bytes(base + 24, cert_der);
+    let _ = ffi::write_bytes(base + 24 + (TLS_SLOT_CERT_MAX as u64), key_sec1);
+    if ca_der.len > 0 {
+        let _ = ffi::write_bytes(base + 24 + (TLS_SLOT_CERT_MAX as u64) + (TLS_SLOT_KEY_MAX as u64), ca_der);
+    }
+}
+
+// Initialize a thread-safe double-buffered certificate store (fails closed if cert/key mismatch).
+fn tls_store_init(cert_der: const u8[:], key_sec1: const u8[:], ca_der: const u8[:] = "") -> TlsCertStore {
+    if !tls_validate_pair(cert_der, key_sec1, ca_der) {
+        return TlsCertStore { .. };
+    }
+    let ptr = ffi::alloc(TLS_STORE_BYTES);
+    if ptr == 0 { return TlsCertStore { .. }; }
+    let mu = ffi::mutex_new();
+    if mu == 0 {
+        ffi::free(ptr);
+        return TlsCertStore { .. };
+    }
+    ffi::store_u64(ptr + 0, mu);
+    ffi::store_i64(ptr + 8, 0);  // active slot = 0
+    ffi::store_i64(ptr + 16, 1); // generation = 1
+    tls_write_slot(ptr, 0, cert_der, key_sec1, ca_der);
+    return TlsCertStore { ptr: ptr };
+}
+
+// Atomically rotate certificate/key into the inactive slot, validate BEFORE flipping, and bump generation.
+// On any validation error, returns false without touching the active slot.
+fn tls_store_rotate(store: const TlsCertStore&, cert_der: const u8[:],
+                    key_sec1: const u8[:], ca_der: const u8[:] = "") -> bool {
+    if store.ptr == 0 { return false; }
+    if !tls_validate_pair(cert_der, key_sec1, ca_der) {
+        return false;
+    }
+    let mu = ffi::load_u64(store.ptr + 0);
+    ffi::mutex_lock(mu);
+    let cur = ffi::load_i64(store.ptr + 8);
+    let next_slot: i64 = if cur == 0 { 1 } else { 0 };
+    tls_write_slot(store.ptr, next_slot, cert_der, key_sec1, ca_der);
+    ffi::store_i64(store.ptr + 8, next_slot);
+    let g = ffi::load_i64(store.ptr + 16);
+    ffi::store_i64(store.ptr + 16, g + 1);
+    ffi::mutex_unlock(mu);
+    return true;
+}
+
+// Take a consistent, lock-protected snapshot of the currently active (cert, key, ca, generation).
+fn tls_store_snapshot(store: const TlsCertStore&, cert_out: u8[>..]&, key_out: u8[>..]&,
+                      ca_out: u8[>..]&, gen_out: i64&) -> bool {
+    cert_out.clear(); key_out.clear(); ca_out.clear(); gen_out = 0;
+    if store.ptr == 0 { return false; }
+    let mu = ffi::load_u64(store.ptr + 0);
+    ffi::mutex_lock(mu);
+    let cur = ffi::load_i64(store.ptr + 8);
+    let g = ffi::load_i64(store.ptr + 16);
+    let base = tls_slot_base(store.ptr, cur);
+    let clen = ffi::load_i64(base + 0);
+    let klen = ffi::load_i64(base + 8);
+    let calen = ffi::load_i64(base + 16);
+    var ok = (clen >= 64 && clen <= TLS_SLOT_CERT_MAX && klen == 121 && calen >= 0 && calen <= TLS_SLOT_CA_MAX);
+    if ok {
+        ok = ffi::bytes(base + 24, clen, cert_out) &&
+             ffi::bytes(base + 24 + (TLS_SLOT_CERT_MAX as u64), klen, key_out);
+        if ok && calen > 0 {
+            ok = ffi::bytes(base + 24 + (TLS_SLOT_CERT_MAX as u64) + (TLS_SLOT_KEY_MAX as u64), calen, ca_out);
+        }
+    }
+    ffi::mutex_unlock(mu);
+    if !ok {
+        cert_out.clear(); key_out.clear(); ca_out.clear();
+        return false;
+    }
+    gen_out = g;
+    return true;
+}
+
+fn tls_store_gen(store: const TlsCertStore&) -> i64 {
+    if store.ptr == 0 { return 0; }
+    let mu = ffi::load_u64(store.ptr + 0);
+    ffi::mutex_lock(mu);
+    let g = ffi::load_i64(store.ptr + 16);
+    ffi::mutex_unlock(mu);
+    return g;
+}
+
+fn tls_store_free(store: TlsCertStore&) {
+    if store.ptr == 0 { return; }
+    let mu = ffi::load_u64(store.ptr + 0);
+    // Wipe private key slots before releasing heap memory
+    for s in 2 {
+        let kbase = tls_slot_base(store.ptr, s) + 24 + (TLS_SLOT_CERT_MAX as u64);
+        for i in TLS_SLOT_KEY_MAX { ffi::store_u8(kbase + (i as u64), 0); }
+    }
+    if mu != 0 { ffi::mutex_free(mu); }
+    ffi::free(store.ptr);
+    store.ptr = 0;
+}
+
+// Synchronous Pure-K RFC 8446 TLS 1.3 Server Handshake (enforces mTLS when `ca_der` is non-empty).
+fn tls_server_handshake_mtls(fd: i64, store: const TlsCertStore&, ch: tls::Channel&,
+                             client_cn: u8[>..]&, client_org: u8[>..]&,
+                             cert_gen_out: i64&, timeout_ms: i32 = 10000) -> bool {
+    var cert: u8[>..] = []; var key: u8[>..] = []; var ca: u8[>..] = [];
+    if !tls_store_snapshot(store, cert, key, ca, cert_gen_out) { return false; }
+    var local_ch = tls::Channel { .. };
+    var cn: u8[>..] = []; var org: u8[>..] = [];
+    var ok = false;
+    task_scope(tls::server_handshake_async(fd, cert[..], key[..], ca[..], local_ch, cn, org, timeout_ms)) { scope =>
+        ok = scope.join(0);
+    }
+    secure_zero(key[..]);
+    if !ok { return false; }
+    ch = local_ch;
+    client_cn.clear(); client_cn.append(cn[..]);
+    client_org.clear(); client_org.append(org[..]);
+    return true;
+}
+
+// Serve a single HTTP/1.1 request over an accepted Pure-K RFC 8446 TLS 1.3 (+ optional mTLS) TCP socket.
+// Populates `X-Kboot-Mtls-Cn`, `X-Kboot-Mtls-Org`, and `X-Kboot-Tls-Gen` on the Request for handlers.
+fn tls_serve_http_once<Handler>(peer: i64, store: const TlsCertStore&, timeout_ms: i32 = 5000) -> bool {
+    let _ = net::set_timeout(peer, timeout_ms, timeout_ms);
+    var ch = tls::Channel { .. };
+    var c_cn: u8[>..] = []; var c_org: u8[>..] = [];
+    var gen: i64 = 0;
+    if !tls_server_handshake_mtls(peer, store, ch, c_cn, c_org, gen, timeout_ms) {
+        return false;
+    }
+    defer { let _ = tls::shutdown(peer, ch); }
+
+    var raw: u8[>..] = [];
+    var hdr_end: i64 = -1;
+    loop {
+        let rel = find(raw[..], "\r\n\r\n");
+        if rel >= 0 { hdr_end = rel; break; }
+        if raw.len > 65536 { return false; }
+        var chunk: u8[>..] = [];
+        if !tls::receive(peer, ch, chunk) || chunk.len == 0 { return false; }
+        raw.append(chunk[..]);
+    }
+
+    var req = Request { sock: peer, .. };
+    let head = raw[..hdr_end];
+    let first_nl = find(head, "\r\n");
+    let req_line = if first_nl < 0 { head } else { head[..first_nl] };
+    let sp1 = find(req_line, " ");
+    if sp1 <= 0 { return false; }
+    req.method = kboot_ddd::clip(req_line[..sp1], 15);
+    let r2 = req_line[sp1 + 1..];
+    let sp2 = find(r2, " ");
+    let target = if sp2 < 0 { r2 } else { r2[..sp2] };
+    req.raw_target = kboot_ddd::clip(target, 1023);
+    let qm = find(target, "?");
+    if qm >= 0 {
+        req.path = kboot_ddd::clip(target[..qm], 511);
+        req.query = kboot_ddd::clip(target[qm + 1..], 511);
+    } else {
+        req.path = kboot_ddd::clip(target, 511);
+    }
+
+    var content_len: i64 = 0;
+    if first_nl >= 0 {
+        var pos = first_nl + 2;
+        while pos < head.len {
+            let nl = find(head[pos..], "\r\n");
+            let end = if nl < 0 { head.len } else { pos + nl };
+            let line = head[pos..end];
+            let col = find(line, ":");
+            if col > 0 {
+                let hk = trim(line[..col]);
+                let hv = trim(line[col + 1..]);
+                req.headers.push(HeaderKV {
+                    name: kboot_ddd::clip(hk, 63),
+                    value: kboot_ddd::clip(hv, 255),
+                });
+                if eq_fold(hk, "Content-Length") {
+                    let cl, cok = parse_int(hv, 10);
+                    if cok && cl > 0 { content_len = cl; }
+                }
+            }
+            if nl < 0 { break; }
+            pos = end + 2;
+        }
+    }
+    if c_cn.len > 0 {
+        req.headers.push(HeaderKV { name: "X-Kboot-Mtls-Cn", value: kboot_ddd::clip(c_cn[..], 255) });
+    }
+    if c_org.len > 0 {
+        req.headers.push(HeaderKV { name: "X-Kboot-Mtls-Org", value: kboot_ddd::clip(c_org[..], 255) });
+    }
+    var gs: u8[>..] = []; format(gs, gen);
+    req.headers.push(HeaderKV { name: "X-Kboot-Tls-Gen", value: kboot_ddd::clip(gs[..], 255) });
+
+    let body_start = hdr_end + 4;
+    if content_len > 0 && content_len <= 1048576 {
+        while raw.len - body_start < content_len {
+            var chunk: u8[>..] = [];
+            if !tls::receive(peer, ch, chunk) || chunk.len == 0 { break; }
+            raw.append(chunk[..]);
+        }
+        let avail = raw.len - body_start;
+        let take = if avail > content_len { content_len } else { avail };
+        if take > 0 { req.body.append(raw[body_start..body_start + take]); }
+    }
+
+    var resp = Response { .. };
+    Handler(req, resp);
+
+    var wire: u8[>..] = [];
+    format(wire, "HTTP/1.1 ", resp.status, " ", status_reason(resp.status), "\r\n");
+    if resp.content_type.len > 0 { format(wire, "Content-Type: ", resp.content_type[..], "\r\n"); }
+    format(wire, "Content-Length: ", resp.body.len, "\r\nConnection: close\r\n");
+    for i in resp.headers.len {
+        format(wire, resp.headers[i].name[..], ": ", resp.headers[i].value[..], "\r\n");
+    }
+    wire.append("\r\n");
+    if resp.body.len > 0 { wire.append(resp.body[..]); }
+    return tls::send(peer, ch, wire[..]);
+}
+
+// Pure-K RFC 8446 TLS 1.3 (+ optional mTLS) HTTPS Client Request.
+fn tls_client_http_request(host: const u8[:], port: i32, sni_host: const u8[:],
+                           ca_cert_der: const u8[:], client_cert_der: const u8[:],
+                           client_key_sec1: const u8[:], method: const u8[:], target: const u8[:],
+                           content_type: const u8[:], extra_headers: const u8[:], body: const u8[:],
+                           timeout_ms: i32, resp_headers: u8[>..]&, resp_body: u8[>..]&) -> i32 {
+    resp_headers.clear(); resp_body.clear();
+    let sock = net::connect_tcp(host, port, timeout_ms);
+    if sock <= 0 { return -2; }
+    defer net::close(sock);
+    let _ = net::set_timeout(sock, timeout_ms, timeout_ms);
+
+    var ch = tls::Channel { .. };
+    let eff_sni = if sni_host.len > 0 { sni_host } else { host };
+    if !tls::client_handshake(sock, eff_sni, ca_cert_der, ch, client_cert_der, client_key_sec1) {
+        return -3; // TLS / mTLS handshake rejected
+    }
+    defer { let _ = tls::shutdown(sock, ch); }
+
+    var req: u8[>..] = [];
+    format(req, method, " ", target, " HTTP/1.1\r\nHost: ", eff_sni, "\r\nConnection: close\r\n");
+    if content_type.len > 0 { format(req, "Content-Type: ", content_type, "\r\n"); }
+    if body.len > 0 || method == "POST" || method == "PUT" {
+        format(req, "Content-Length: ", body.len, "\r\n");
+    }
+    if extra_headers.len > 0 {
+        req.append(extra_headers);
+        if !ends_with(extra_headers, "\r\n") { req.append("\r\n"); }
+    }
+    req.append("\r\n");
+    if body.len > 0 { req.append(body); }
+    if !tls::send(sock, ch, req[..]) { return -1; }
+
+    var raw: u8[>..] = [];
+    loop {
+        var chunk: u8[>..] = [];
+        if !tls::receive(sock, ch, chunk) { break; }
+        if chunk.len == 0 { break; }
+        raw.append(chunk[..]);
+        if raw.len > 4194304 { break; }
+    }
+    let hdr_end = find(raw[..], "\r\n\r\n");
+    if hdr_end < 0 { return -1; }
+    let st_end = find(raw[..hdr_end], "\r\n");
+    let st_line = if st_end < 0 { raw[..hdr_end] } else { raw[..st_end] };
+    if !starts_with(st_line, "HTTP/1.") { return -1; }
+    let sp1 = find(st_line, " ");
+    if sp1 < 0 { return -1; }
+    let rest = trim(st_line[sp1 + 1..]);
+    let sp2 = find(rest, " ");
+    let code_s = if sp2 < 0 { rest } else { rest[..sp2] };
+    let code, ok = parse_int(code_s, 10);
+    if !ok || code < 100 || code > 599 { return -1; }
+    if st_end >= 0 && st_end + 2 <= hdr_end {
+        resp_headers.append(raw[st_end + 2..hdr_end]);
+    }
+    if hdr_end + 4 < raw.len {
+        resp_body.append(raw[hdr_end + 4..]);
+    }
+    return code as! i32;
+}
+
+// ---------------------------------------------------------------------------
+// Spring Actuator-Grade Ops Endpoints: /healthz, /readyz, /metrics, /_kboot/diagnostics
+// ---------------------------------------------------------------------------
+
+fn ops_ct_eq(a: const u8[:], b: const u8[:]) -> bool {
+    if a.len != b.len { return false; }
+    var diff: u8 = 0;
+    for i in a.len { diff = diff | (a[i] ^ b[i]); }
+    return diff == 0;
+}
+
+// Handle standard Kense OS / Actuator operational endpoints. Returns true if the path was handled.
+// `/_kboot/diagnostics` requires a non-empty `ops_token` matched via `Authorization: Bearer <token>`.
+fn handle_ops_endpoint(req: const Request&, resp: Response&, service_name: const u8[:],
+                       version: const u8[:], ready: bool, ops_token: const u8[:],
+                       cfg: const kboot_config::Config&, m: const kboot_config::Metrics&) -> bool {
+    let p = req.path[..];
+    if p == "/healthz" {
+        var out: u8[>..] = [];
+        out.append("{\"status\":\"ok\",\"service\":");
+        json::format_string(out, service_name);
+        out.append(",\"version\":");
+        json::format_string(out, version);
+        out.push('}');
+        resp_json(resp, 200, out[..]);
+        return true;
+    }
+    if p == "/readyz" {
+        var out: u8[>..] = [];
+        out.append(if ready { "{\"status\":\"ready\",\"service\":" } else { "{\"status\":\"not_ready\",\"service\":" });
+        json::format_string(out, service_name);
+        out.push('}');
+        resp_json(resp, if ready { 200 } else { 503 }, out[..]);
+        return true;
+    }
+    if p == "/metrics" {
+        var prom: u8[>..] = [];
+        kboot_config::metrics_render_prometheus(m, prom);
+        resp.content_type = "text/plain; version=0.0.4; charset=utf-8";
+        resp.status = 200;
+        resp.body.clear();
+        resp.body.append(prom[..]);
+        resp.handled = true;
+        return true;
+    }
+    if p == "/_kboot/diagnostics" {
+        if ops_token.len == 0 {
+            resp_json(resp, 403, "{\"error\":\"diagnostics_disabled\"}");
+            return true;
+        }
+        let auth = req_header(req, "Authorization");
+        var expected: u8[>..] = [];
+        format(expected, "Bearer ", ops_token);
+        if !ops_ct_eq(auth, expected[..]) {
+            resp_json(resp, 401, "{\"error\":\"unauthorized\"}");
+            return true;
+        }
+        var snap: u8[>..] = [];
+        kboot_config::diagnostics_snapshot_json(service_name, version, cfg, m, snap);
+        resp_json(resp, 200, snap[..]);
+        return true;
+    }
+    return false;
 }
