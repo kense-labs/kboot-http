@@ -4963,3 +4963,157 @@ fn test_dispatch_assert<Handler>(req: const Request&, expect_status: i32,
     if must_contain.len > 0 && find(resp_out.body[..], must_contain) < 0 { return false; }
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// P2/P3: Full-Stack Observability Middleware (`obs_wrap_handler`),
+// OpenAI-Compatible SSE Streaming Server & Client (`http_post_sse_stream`),
+// and Lightweight TCP Transport Helpers for Mesh SMTP
+// ---------------------------------------------------------------------------
+
+fn tcp_connect(host: const u8[:], port: i32, timeout_ms: i32) -> i64 {
+    let s = net::connect_tcp(host, port, timeout_ms);
+    if s > 0 { let _ = net::set_timeout(s, timeout_ms, timeout_ms); }
+    return s;
+}
+fn tcp_write_all(sock: i64, data: const u8[:]) -> bool { return net::write_all(sock, data); }
+fn tcp_read(sock: i64, out: u8[>..]&, max_bytes: i64) -> i64 { return net::read(sock, out, max_bytes); }
+fn tcp_close(sock: i64) { net::close(sock); }
+
+// Auto-instrument an HTTP handler: extracts W3C traceparent, records latency histogram + metrics + OTLP span,
+// echoes `traceparent` on response, and formats an MDC JSON log line into `log_line_out`.
+fn obs_wrap_handler<Handler>(req: const Request&, resp: Response&, service: const u8[:],
+                             logger: const kboot_config::Logger&, hist: kboot_config::LatencyHist&,
+                             metrics: kboot_config::Metrics&, batcher: kboot_config::OtlpBatcher&,
+                             log_line_out: u8[>..]&) {
+    var tctx = TraceContext { .. };
+    let _ = req_extract_traceparent(req, tctx);
+    let t0 = time_ns();
+    Handler(req, resp);
+    let t1 = time_ns();
+    let dur_us = if t1 > t0 { (t1 - t0) / 1000 } else { 0 };
+    resp_set_traceparent(resp, tctx);
+
+    kboot_config::hist_observe_us(hist, dur_us);
+    kboot_config::metric_inc(metrics, "http_requests_total", 1);
+    if resp.status >= 500 { kboot_config::metric_inc(metrics, "http_errors_5xx_total", 1); }
+
+    var sname: u8[>..] = [];
+    format(sname, req.method[..], " ", req.path[..]);
+    var st_s: u8[>..] = [];
+    format(st_s, resp.status);
+    let _ = kboot_config::otlp_batch_add(batcher, kboot_config::OtlpSpan {
+        trace_id: kboot_ddd::clip(tctx.trace_id[..], 32),
+        span_id: kboot_ddd::clip(tctx.span_id[..], 16),
+        parent_span_id: kboot_ddd::clip(tctx.parent_span_id[..], 16),
+        name: kboot_ddd::clip(sname[..], 63),
+        service: kboot_ddd::clip(service, 63),
+        start_ns: t0,
+        end_ns: t1,
+        status_code: if resp.status >= 500 { 2 } else { 1 },
+        attr_key: "http.status_code",
+        attr_val: kboot_ddd::clip(st_s[..], 127),
+    });
+
+    let mdc = kboot_config::MdcContext {
+        trace_id: kboot_ddd::clip(tctx.trace_id[..], 32),
+        span_id: kboot_ddd::clip(tctx.span_id[..], 16),
+        org_id: kboot_ddd::clip(req_header(req, "X-Kense-Org"), 63),
+        project_id: kboot_ddd::clip(req_header(req, "X-Kense-Project"), 63),
+        request_id: kboot_ddd::clip(req_header(req, "X-Request-Id"), 63),
+        actor_id: kboot_ddd::clip(req_header(req, "X-Kense-Actor"), 63),
+    };
+    let lvl = if resp.status >= 500 { kboot_config::LOG_ERROR } else { kboot_config::LOG_INFO };
+    let _ = kboot_config::log_mdc_format_json(logger, lvl, mdc, sname[..], "status", st_s[..], log_line_out);
+}
+
+// Server-side OpenAI-compatible SSE chunk streaming helpers (for KStack Playground / AI Assistant).
+fn sse_begin_stream(sock: i64) -> bool {
+    return net::write_all(sock,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+}
+
+fn sse_send_openai_chunk(sock: i64, delta_content: const u8[:]) -> bool {
+    var frame: u8[>..] = [];
+    frame.append("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":");
+    json::format_string(frame, delta_content);
+    frame.append("}}]}\n\n");
+    return net::write_all(sock, frame[..]);
+}
+
+fn sse_send_openai_done(sock: i64) -> bool {
+    return net::write_all(sock, "data: [DONE]\n\n");
+}
+
+// Live streaming HTTP POST SSE client: invokes `OnData(data_line)` for every `data: ...` frame.
+// Returning false from `OnData` immediately closes the TCP socket (instant mid-stream cancellation!).
+fn http_post_sse_stream<OnData>(host: const u8[:], port: i32, target: const u8[:],
+                                 extra_headers: const u8[:], body: const u8[:],
+                                 timeout_ms: i32, status_out: i32&) -> bool {
+    status_out = 0;
+    let sock = net::connect_tcp(host, port, timeout_ms);
+    if sock <= 0 { status_out = -2; return false; }
+    defer net::close(sock);
+    let _ = net::set_timeout(sock, timeout_ms, timeout_ms);
+
+    var req: u8[>..] = [];
+    format(req, "POST ", target, " HTTP/1.1\r\nHost: ", host, ":", port,
+           "\r\nAccept: text/event-stream\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ",
+           body.len, "\r\n");
+    if extra_headers.len > 0 {
+        req.append(extra_headers);
+        if !ends_with(extra_headers, "\r\n") { req.append("\r\n"); }
+    }
+    req.append("\r\n");
+    if !net::write_all(sock, req[..]) { return false; }
+    if body.len > 0 && !net::write_all(sock, body) { return false; }
+
+    var buf: u8[>..] = [];
+    var hdr_end: i64 = -1;
+    loop {
+        let rel = find(buf[..], "\r\n\r\n");
+        if rel >= 0 { hdr_end = rel; break; }
+        if buf.len > 65536 { return false; }
+        let n = net::read(sock, buf, 4096);
+        if n <= 0 { return false; }
+    }
+    let st_end = find(buf[..hdr_end], "\r\n");
+    let st_line = if st_end < 0 { buf[..hdr_end] } else { buf[..st_end] };
+    let sp1 = find(st_line, " ");
+    if sp1 < 0 { return false; }
+    let rest = trim(st_line[sp1 + 1..]);
+    let sp2 = find(rest, " ");
+    let code_s = if sp2 < 0 { rest } else { rest[..sp2] };
+    let code, ok = parse_int(code_s, 10);
+    if !ok { return false; }
+    status_out = code as! i32;
+    if code < 200 || code >= 300 { return false; }
+
+    var stream_buf: u8[>..] = [];
+    if hdr_end + 4 < buf.len { stream_buf.append(buf[hdr_end + 4..]); }
+    var cursor: i64 = 0;
+    loop {
+        while cursor < stream_buf.len {
+            let nl = find(stream_buf[cursor..], "\n");
+            if nl < 0 { break; }
+            var line_end = cursor + nl;
+            if line_end > cursor && stream_buf[line_end - 1] == '\r' { line_end -= 1; }
+            let line = stream_buf[cursor..line_end];
+            cursor = cursor + nl + 1;
+            if starts_with(line, "data:") {
+                let pay = trim(line[5..]);
+                if pay == "[DONE]" { return true; }
+                if !OnData(pay) { return true; } // Caller requested clean mid-stream cancel!
+            }
+        }
+        if cursor > 0 {
+            var rem: u8[>..] = [];
+            if cursor < stream_buf.len { rem.append(stream_buf[cursor..]); }
+            stream_buf.clear();
+            stream_buf.append(rem[..]);
+            cursor = 0;
+        }
+        let n = net::read(sock, stream_buf, 4096);
+        if n <= 0 { break; }
+    }
+    return true;
+}

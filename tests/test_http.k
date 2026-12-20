@@ -725,5 +725,22 @@ fn main() {
         kboot_http::resp_json(s, 200, "{\"ok\":true}");
     });
 
+    // P2: Full-stack ObsMiddleware (`obs_wrap_handler`) auto-instrumentation
+    var ol = kboot_config::Logger { component: "orders", min_level: kboot_config::LOG_INFO, json_format: true };
+    var oh = kboot_config::LatencyHist { .. };
+    var om = kboot_config::Metrics { .. };
+    var ob = kboot_config::OtlpBatcher { service: "orders", .. };
+    var olog: u8[>..] = [];
+    var mreq = kboot_http::Request { .. };
+    kboot_http::test_req_init(mreq, "GET", "/v1/orders", "");
+    mreq.headers.push(kboot_http::HeaderKV { name: "X-Kense-Org", value: "orgA" });
+    var mresp = kboot_http::Response { .. };
+    kboot_http::obs_wrap_handler(mreq, mresp, "orders", ol, oh, om, ob, olog) { q, s =>
+        let _ = q;
+        kboot_http::resp_json(s, 200, "{\"orders\":[]}");
+    };
+    assert(mresp.status == 200 && oh.count == 1 && ob.spans.len == 1);
+    assert(find(olog[..], "\"org_id\":\"orgA\"") >= 0 && find(olog[..], "\"status\":\"200\"") >= 0);
+
     print("kboot_http tests passed");
 }
