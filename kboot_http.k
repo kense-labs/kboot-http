@@ -5117,3 +5117,563 @@ fn http_post_sse_stream<OnData>(host: const u8[:], port: i32, target: const u8[:
     }
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Idiomatic K `using` / `dispose()` Resource Handles & Async-First HTTP / TLS 1.3
+// (Formally verified by specs/tla/AsyncTaskCancelDispose.tla)
+// ---------------------------------------------------------------------------
+
+// C#-style `using` disposable TCP socket handle (`using var sock = await tcp_socket_connect_async(...);`).
+// Idempotent: safe across normal exit, early return, and async task cancellation.
+struct TcpSocket {
+    fd: i64 = -1,
+}
+
+fn tcp_socket_wrap(fd: i64) -> TcpSocket {
+    return TcpSocket { fd: fd };
+}
+
+fn tcp_socket_valid(s: const TcpSocket&) -> bool {
+    return s.fd > 0;
+}
+
+fn dispose(s: TcpSocket&) {
+    if s.fd > 0 {
+        net::close(s.fd);
+        s.fd = -1;
+    }
+}
+
+// Make TlsCertStore directly usable with `using var store = tls_store_init(...);`
+fn dispose(store: TlsCertStore&) {
+    tls_store_free(store);
+}
+
+async fn tcp_socket_connect_async(host: const u8[:], port: i32, timeout_ms: i32) -> TcpSocket {
+    let fd = await net::connect_tcp_async(host, port, timeout_ms);
+    if fd <= 0 { return TcpSocket { fd: -1 }; }
+    return TcpSocket { fd: fd };
+}
+
+async fn tcp_socket_accept_async(listener_fd: i64, timeout_ms: i32) -> TcpSocket {
+    let fd = await net::accept_async(listener_fd, timeout_ms);
+    if fd <= 0 { return TcpSocket { fd: -1 }; }
+    return TcpSocket { fd: fd };
+}
+
+// Compile-time Async HTTP Route Decorators (`on async fn` — zero-reflection monomorphized async dispatch).
+decorator AsyncGet(path: const u8[:]) on async fn;
+decorator AsyncPost(path: const u8[:]) on async fn;
+decorator AsyncPut(path: const u8[:]) on async fn;
+decorator AsyncPatch(path: const u8[:]) on async fn;
+decorator AsyncDelete(path: const u8[:]) on async fn;
+decorator AsyncRoute(method: const u8[:], path: const u8[:]) on async fn;
+
+// Fixed-layout (`AK_FIXED`), zero-allocation Async Request & Response structs:
+// 100% borrowable across `await` points in `async fn` handlers & `@AsyncGet/@AsyncPost` routes!
+struct AsyncRequest {
+    method: u8[16] = [0; 16],
+    method_len: i32 = 0,
+    path: u8[256] = [0; 256],
+    path_len: i32 = 0,
+    query: u8[256] = [0; 256],
+    query_len: i32 = 0,
+    auth: u8[256] = [0; 256],
+    auth_len: i32 = 0,
+    org_id: u8[64] = [0; 64],
+    org_id_len: i32 = 0,
+    project_id: u8[64] = [0; 64],
+    project_id_len: i32 = 0,
+    traceparent: u8[64] = [0; 64],
+    traceparent_len: i32 = 0,
+    mtls_cn: u8[64] = [0; 64],
+    mtls_cn_len: i32 = 0,
+    tls_gen: i64 = 0,
+    param0: u8[128] = [0; 128],
+    param0_len: i32 = 0,
+    body: u8[2048] = [0; 2048],
+    body_len: i32 = 0,
+}
+
+struct AsyncResponse {
+    status: i32 = 200,
+    content_type: u8[128] = [0; 128],
+    content_type_len: i32 = 0,
+    extra_headers: u8[512] = [0; 512],
+    extra_headers_len: i32 = 0,
+    body: u8[3072] = [0; 3072],
+    body_len: i32 = 0,
+}
+
+fn async_copy_fixed(dst: u8[:], len_out: i32&, src: const u8[:]) {
+    let n = if src.len > dst.len { dst.len } else { src.len };
+    for i in n { dst[i] = src[i]; }
+    len_out = n as! i32;
+}
+
+fn async_resp_json(resp: AsyncResponse&, status: i32, body: const u8[:]) {
+    resp.status = status;
+    async_copy_fixed(resp.content_type[..], resp.content_type_len, "application/json; charset=utf-8");
+    async_copy_fixed(resp.body[..], resp.body_len, body);
+}
+
+fn async_match_route(method: const u8[:], pattern: const u8[:], req: AsyncRequest&) -> bool {
+    if method != "*" && req.method[..req.method_len] != method { return false; }
+    let act = req.path[..req.path_len];
+    if pattern == act { return true; }
+    // Segment matcher supporting `:param` / `{param}` (captures first param into `req.param0`)
+    var pi: i64 = 0; var ai: i64 = 0;
+    while pi < pattern.len && ai < act.len {
+        let p_sl = find(pattern[pi..], "/");
+        let a_sl = find(act[ai..], "/");
+        let pe = if p_sl < 0 { pattern.len } else { pi + p_sl };
+        let ae = if a_sl < 0 { act.len } else { ai + a_sl };
+        let pseg = pattern[pi..pe];
+        let aseg = act[ai..ae];
+        if pseg.len > 0 && (pseg[0] == ':' || (pseg[0] == '{' && pseg[pseg.len - 1] == '}')) {
+            if aseg.len == 0 { return false; }
+            async_copy_fixed(req.param0[..], req.param0_len, aseg);
+        } else if pseg != aseg {
+            return false;
+        }
+        if p_sl < 0 && a_sl < 0 { return true; }
+        if p_sl < 0 || a_sl < 0 { return false; }
+        pi = pe + 1; ai = ae + 1;
+    }
+    return pi == pattern.len && ai == act.len;
+}
+
+// Compile-time async route dispatcher for `namespace kboot_routes`.
+async fn dispatch_async_routes<AppCtx>(ctx: AppCtx&, req: AsyncRequest&, resp: AsyncResponse&) -> bool {
+    const for <N, F, M> in decorated<AsyncGet, namespace kboot_routes> {
+        if async_match_route("GET", M.path, req) { await F(ctx, req, resp); return true; }
+    }
+    const for <N, F, M> in decorated<AsyncPost, namespace kboot_routes> {
+        if async_match_route("POST", M.path, req) { await F(ctx, req, resp); return true; }
+    }
+    const for <N, F, M> in decorated<AsyncPut, namespace kboot_routes> {
+        if async_match_route("PUT", M.path, req) { await F(ctx, req, resp); return true; }
+    }
+    const for <N, F, M> in decorated<AsyncPatch, namespace kboot_routes> {
+        if async_match_route("PATCH", M.path, req) { await F(ctx, req, resp); return true; }
+    }
+    const for <N, F, M> in decorated<AsyncDelete, namespace kboot_routes> {
+        if async_match_route("DELETE", M.path, req) { await F(ctx, req, resp); return true; }
+    }
+    const for <N, F, M> in decorated<AsyncRoute, namespace kboot_routes> {
+        if async_match_route(M.method, M.path, req) { await F(ctx, req, resp); return true; }
+    }
+    return false;
+}
+
+// Parse raw HTTP/1.1 bytes into fixed-layout AsyncRequest (shared by async HTTP & async TLS servers).
+fn http_parse_raw_into_async_req(raw: const u8[:], hdr_end: i64, req: AsyncRequest&, content_len_out: i64&) -> bool {
+    req = AsyncRequest { .. };
+    content_len_out = 0;
+    let head = raw[..hdr_end];
+    let first_nl = find(head, "\r\n");
+    let req_line = if first_nl < 0 { head } else { head[..first_nl] };
+    let sp1 = find(req_line, " ");
+    if sp1 <= 0 { return false; }
+    async_copy_fixed(req.method[..], req.method_len, req_line[..sp1]);
+    let r2 = req_line[sp1 + 1..];
+    let sp2 = find(r2, " ");
+    let target = if sp2 < 0 { r2 } else { r2[..sp2] };
+    let qm = find(target, "?");
+    if qm >= 0 {
+        async_copy_fixed(req.path[..], req.path_len, target[..qm]);
+        async_copy_fixed(req.query[..], req.query_len, target[qm + 1..]);
+    } else {
+        async_copy_fixed(req.path[..], req.path_len, target);
+    }
+    if first_nl >= 0 {
+        var pos = first_nl + 2;
+        while pos < head.len {
+            let nl = find(head[pos..], "\r\n");
+            let end = if nl < 0 { head.len } else { pos + nl };
+            let line = head[pos..end];
+            let col = find(line, ":");
+            if col > 0 {
+                let hk = trim(line[..col]);
+                let hv = trim(line[col + 1..]);
+                if eq_fold(hk, "Content-Length") {
+                    let cl, cok = parse_int(hv, 10);
+                    if cok && cl > 0 { content_len_out = cl; }
+                } else if eq_fold(hk, "Authorization") {
+                    async_copy_fixed(req.auth[..], req.auth_len, hv);
+                } else if eq_fold(hk, "X-Kense-Org") {
+                    async_copy_fixed(req.org_id[..], req.org_id_len, hv);
+                } else if eq_fold(hk, "X-Kense-Project") {
+                    async_copy_fixed(req.project_id[..], req.project_id_len, hv);
+                } else if eq_fold(hk, "traceparent") {
+                    async_copy_fixed(req.traceparent[..], req.traceparent_len, hv);
+                }
+            }
+            if nl < 0 { break; }
+            pos = end + 2;
+        }
+    }
+    return true;
+}
+
+fn http_serialize_async_response(resp: const AsyncResponse&, wire: u8[>..]&) {
+    wire.clear();
+    let no_body = (resp.status >= 100 && resp.status < 200) || resp.status == 204 || resp.status == 304;
+    format(wire, "HTTP/1.1 ", resp.status, " ", status_reason(resp.status), "\r\n");
+    if resp.content_type_len > 0 && !no_body {
+        format(wire, "Content-Type: ", resp.content_type[..resp.content_type_len], "\r\n");
+    }
+    if !no_body { format(wire, "Content-Length: ", resp.body_len, "\r\n"); }
+    wire.append("Connection: close\r\n");
+    if resp.extra_headers_len > 0 { wire.append(resp.extra_headers[..resp.extra_headers_len]); }
+    wire.append("\r\n");
+    if !no_body && resp.body_len > 0 { wire.append(resp.body[..resp.body_len]); }
+}
+
+// Cancellable non-blocking HTTP/1.1 request reader into AsyncRequest. Returns 1=ok, 0=EOF, -1=error/timeout.
+async fn read_request_async(sock: i64, timeout_ms: i32, req: AsyncRequest&) -> i32 {
+    var raw: u8[>..] = [];
+    var hdr_end: i64 = -1;
+    loop {
+        let rel = find(raw[..], "\r\n\r\n");
+        if rel >= 0 { hdr_end = rel; break; }
+        if raw.len > 65536 { return -1; }
+        let n = await net::read_async(sock, raw, 8192, timeout_ms);
+        if n <= 0 { return if raw.len == 0 && n == 0 { 0 } else { -1 }; }
+    }
+    var cl: i64 = 0;
+    if !http_parse_raw_into_async_req(raw[..], hdr_end, req, cl) { return -1; }
+    let body_start = hdr_end + 4;
+    if cl > 0 && cl <= 4096 {
+        while raw.len - body_start < cl {
+            let n = await net::read_async(sock, raw, 8192, timeout_ms);
+            if n <= 0 { break; }
+        }
+        let avail = raw.len - body_start;
+        let take = if avail > cl { cl } else { avail };
+        if take > 0 { async_copy_fixed(req.body[..], req.body_len, raw[body_start..body_start + take]); }
+    }
+    return 1;
+}
+
+// Cancellable non-blocking HTTP/1.1 response writer for AsyncResponse.
+async fn write_response_async(sock: i64, resp: const AsyncResponse&, timeout_ms: i32 = 5000) -> bool {
+    var wire: u8[>..] = [];
+    http_serialize_async_response(resp, wire);
+    let w = await net::write_async(sock, wire[..], timeout_ms);
+    return w == wire.len;
+}
+
+// Non-blocking async HTTP/1.1 single-connection server for `async fn` route handlers (compile-time async dispatch).
+async fn serve_async_routes_once<AppCtx>(ctx: AppCtx&, peer_fd: i64, timeout_ms: i32 = 5000) -> bool {
+    using var peer = tcp_socket_wrap(peer_fd);
+    if !tcp_socket_valid(peer) { return false; }
+    var req = AsyncRequest { .. };
+    if (await read_request_async(peer.fd, timeout_ms, req)) != 1 { return false; }
+    var resp = AsyncResponse { .. };
+    if !(await dispatch_async_routes(ctx, req, resp)) {
+        async_resp_json(resp, 404, "{\"error\":\"not_found\"}");
+    }
+    return await write_response_async(peer.fd, resp, timeout_ms);
+}
+
+// Non-blocking cancellable HTTP/1.1 client built on `using var sock = await tcp_socket_connect_async(...)`.
+// Composable with `tasks::join2` (concurrent fan-out) and `tasks::timeout` (cancel-safe socket disposal).
+async fn client_request_async(host: const u8[:], port: i32, method: const u8[:], target: const u8[:],
+                              content_type: const u8[:], extra_headers: const u8[:], body: const u8[:],
+                              timeout_ms: i32, resp_headers: u8[>..]&, resp_body: u8[>..]&) -> i32 {
+    if host.len == 0 || method.len == 0 || target.len == 0 || port <= 0 || port > 65535 ||
+       has_ctl_header_char(host) || has_ctl_header_char(method) || has_ctl_header_char(target) {
+        return -1;
+    }
+    using var sock = await tcp_socket_connect_async(host, port, timeout_ms);
+    if !tcp_socket_valid(sock) { return -2; }
+
+    var req: u8[>..] = [];
+    format(req, method, " ", target, " HTTP/1.1\r\nHost: ", host, ":", port,
+           "\r\nUser-Agent: kboot-http-async/1.1\r\nConnection: close\r\n");
+    if content_type.len > 0 { format(req, "Content-Type: ", content_type, "\r\n"); }
+    if body.len > 0 || method == "POST" || method == "PUT" || method == "PATCH" {
+        format(req, "Content-Length: ", body.len, "\r\n");
+    }
+    if extra_headers.len > 0 {
+        req.append(extra_headers);
+        if !ends_with(extra_headers, "\r\n") { req.append("\r\n"); }
+    }
+    req.append("\r\n");
+    if body.len > 0 { req.append(body); }
+    let w = await net::write_async(sock.fd, req[..], timeout_ms);
+    resp_headers.clear();
+    resp_body.clear();
+    if w != req.len { return -1; }
+
+    var raw: u8[>..] = [];
+    loop {
+        let n = await net::read_async(sock.fd, raw, 16384, timeout_ms);
+        if n == 0 { break; }
+        if n < 0 {
+            if raw.len == 0 { return -1; }
+            break;
+        }
+        if raw.len > 4194304 { break; }
+    }
+    let hdr_end = find(raw[..], "\r\n\r\n");
+    if hdr_end < 0 { return -1; }
+    let st_end = find(raw[..hdr_end], "\r\n");
+    let st_line = if st_end < 0 { raw[..hdr_end] } else { raw[..st_end] };
+    if !starts_with(st_line, "HTTP/1.") { return -1; }
+    let sp1 = find(st_line, " ");
+    if sp1 < 0 { return -1; }
+    let rest = trim(st_line[sp1 + 1..]);
+    let sp2 = find(rest, " ");
+    let code_s = if sp2 < 0 { rest } else { rest[..sp2] };
+    let code, ok = parse_int(code_s, 10);
+    if !ok || code < 100 || code > 599 { return -1; }
+    if st_end >= 0 && st_end + 2 <= hdr_end { resp_headers.append(raw[st_end + 2..hdr_end]); }
+    if hdr_end + 4 < raw.len { resp_body.append(raw[hdr_end + 4..]); }
+    return code as! i32;
+}
+
+// Non-blocking cancellable HTTP POST SSE stream client using `using var sock`.
+// Appends each SSE `data:` frame (newline-separated) into `frames_out`.
+// Set `max_events > 0` to cancel cleanly mid-stream after N events (0 = stream until `[DONE]`).
+async fn http_post_sse_stream_async(host: const u8[:], port: i32, target: const u8[:],
+                                    extra_headers: const u8[:], body: const u8[:],
+                                    timeout_ms: i32, max_events: i64, status_out: i32&,
+                                    frames_out: u8[>..]&, count_out: i64&) -> bool {
+    status_out = 0;
+    count_out = 0;
+    using var sock = await tcp_socket_connect_async(host, port, timeout_ms);
+    if !tcp_socket_valid(sock) { status_out = -2; return false; }
+
+    var req: u8[>..] = [];
+    format(req, "POST ", target, " HTTP/1.1\r\nHost: ", host, ":", port,
+           "\r\nAccept: text/event-stream\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ",
+           body.len, "\r\n");
+    if extra_headers.len > 0 {
+        req.append(extra_headers);
+        if !ends_with(extra_headers, "\r\n") { req.append("\r\n"); }
+    }
+    req.append("\r\n");
+    if body.len > 0 { req.append(body); }
+    let w = await net::write_async(sock.fd, req[..], timeout_ms);
+    frames_out.clear();
+    if w != req.len { return false; }
+
+    var buf: u8[>..] = [];
+    var hdr_end: i64 = -1;
+    loop {
+        let rel = find(buf[..], "\r\n\r\n");
+        if rel >= 0 { hdr_end = rel; break; }
+        if buf.len > 65536 { return false; }
+        let n = await net::read_async(sock.fd, buf, 4096, timeout_ms);
+        if n <= 0 { return false; }
+    }
+    let st_end = find(buf[..hdr_end], "\r\n");
+    let st_line = if st_end < 0 { buf[..hdr_end] } else { buf[..st_end] };
+    let sp1 = find(st_line, " ");
+    if sp1 < 0 { return false; }
+    let rest = trim(st_line[sp1 + 1..]);
+    let sp2 = find(rest, " ");
+    let code_s = if sp2 < 0 { rest } else { rest[..sp2] };
+    let code, ok = parse_int(code_s, 10);
+    if !ok { return false; }
+    status_out = code as! i32;
+    if code < 200 || code >= 300 { return false; }
+
+    var stream_buf: u8[>..] = [];
+    if hdr_end + 4 < buf.len { stream_buf.append(buf[hdr_end + 4..]); }
+    var cursor: i64 = 0;
+    loop {
+        while cursor < stream_buf.len {
+            let nl = find(stream_buf[cursor..], "\n");
+            if nl < 0 { break; }
+            var line_end = cursor + nl;
+            if line_end > cursor && stream_buf[line_end - 1] == '\r' { line_end -= 1; }
+            let line = stream_buf[cursor..line_end];
+            cursor = cursor + nl + 1;
+            if starts_with(line, "data:") {
+                let pay = trim(line[5..]);
+                if pay == "[DONE]" { return true; }
+                if frames_out.len > 0 { frames_out.push('\n'); }
+                frames_out.append(pay);
+                count_out += 1;
+                if max_events > 0 && count_out >= max_events { return true; }
+            }
+        }
+        if cursor > 0 {
+            var rem: u8[>..] = [];
+            if cursor < stream_buf.len { rem.append(stream_buf[cursor..]); }
+            stream_buf.clear();
+            stream_buf.append(rem[..]);
+            cursor = 0;
+        }
+        let n = await net::read_async(sock.fd, stream_buf, 4096, timeout_ms);
+        if n <= 0 { break; }
+    }
+    return true;
+}
+
+// Native Async Pure-K RFC 8446 TLS 1.3 + mTLS Server Request Reader (zero blocking `task_scope`).
+// Caller can `await` DB/Redis/Mesh calls before invoking `tls_server_write_response_async`!
+async fn tls_server_read_request_async(peer_fd: i64, store: TlsCertStore, timeout_ms: i32,
+                                       ch_out: tls::Channel&, req_out: AsyncRequest&) -> bool {
+    var cert: u8[>..] = []; var key: u8[>..] = []; var ca: u8[>..] = [];
+    var gen: i64 = 0;
+    if !tls_store_snapshot(store, cert, key, ca, gen) { return false; }
+    var c_cn: u8[>..] = []; var c_org: u8[>..] = [];
+    let hs_ok = await tls::server_handshake_async(peer_fd, cert[..], key[..], ca[..], ch_out, c_cn, c_org, timeout_ms);
+    secure_zero(key[..]);
+    if !hs_ok { return false; }
+
+    var raw: u8[>..] = [];
+    var hdr_end: i64 = -1;
+    loop {
+        let rel = find(raw[..], "\r\n\r\n");
+        if rel >= 0 { hdr_end = rel; break; }
+        if raw.len > 65536 { await tls::shutdown_async(peer_fd, ch_out, 1000); return false; }
+        var chunk: u8[>..] = [];
+        if !(await tls::receive_async(peer_fd, ch_out, chunk, timeout_ms)) || chunk.len == 0 {
+            await tls::shutdown_async(peer_fd, ch_out, 1000);
+            return false;
+        }
+        raw.append(chunk[..]);
+    }
+    var cl: i64 = 0;
+    if !http_parse_raw_into_async_req(raw[..], hdr_end, req_out, cl) {
+        await tls::shutdown_async(peer_fd, ch_out, 1000);
+        return false;
+    }
+    if c_cn.len > 0 { async_copy_fixed(req_out.mtls_cn[..], req_out.mtls_cn_len, c_cn[..]); }
+    req_out.tls_gen = gen;
+
+    let body_start = hdr_end + 4;
+    if cl > 0 && cl <= 2048 {
+        while raw.len - body_start < cl {
+            var chunk: u8[>..] = [];
+            if !(await tls::receive_async(peer_fd, ch_out, chunk, timeout_ms)) || chunk.len == 0 { break; }
+            raw.append(chunk[..]);
+        }
+        let avail = raw.len - body_start;
+        let take = if avail > cl { cl } else { avail };
+        if take > 0 { async_copy_fixed(req_out.body[..], req_out.body_len, raw[body_start..body_start + take]); }
+    }
+    return true;
+}
+
+// Native Async Pure-K RFC 8446 TLS 1.3 Server Response Writer + graceful close_notify shutdown.
+async fn tls_server_write_response_async(peer_fd: i64, ch: tls::Channel&,
+                                         resp: const AsyncResponse&, timeout_ms: i32 = 5000) -> bool {
+    var wire: u8[>..] = [];
+    http_serialize_async_response(resp, wire);
+    let sent = await tls::send_async(peer_fd, ch, wire[..], timeout_ms);
+    await tls::shutdown_async(peer_fd, ch, 1000);
+    return sent;
+}
+
+// Native Async Pure-K RFC 8446 TLS 1.3 + mTLS HTTPS Client using `using var sock`.
+async fn tls_client_http_request_async(host: const u8[:], port: i32, sni_host: const u8[:],
+                                       ca_cert_der: const u8[:], client_cert_der: const u8[:],
+                                       client_key_sec1: const u8[:], method: const u8[:], target: const u8[:],
+                                       content_type: const u8[:], extra_headers: const u8[:], body: const u8[:],
+                                       timeout_ms: i32, resp_headers: u8[>..]&, resp_body: u8[>..]&) -> i32 {
+    using var sock = await tcp_socket_connect_async(host, port, timeout_ms);
+    if !tcp_socket_valid(sock) { return -2; }
+
+    var ch = tls::Channel { .. };
+    let eff_sni = if sni_host.len > 0 { sni_host } else { host };
+    if !(await tls::client_handshake_async(sock.fd, eff_sni, ca_cert_der, ch, client_cert_der, client_key_sec1, 0, timeout_ms)) {
+        return -3;
+    }
+
+    var req: u8[>..] = [];
+    format(req, method, " ", target, " HTTP/1.1\r\nHost: ", eff_sni, "\r\nConnection: close\r\n");
+    if content_type.len > 0 { format(req, "Content-Type: ", content_type, "\r\n"); }
+    if body.len > 0 || method == "POST" || method == "PUT" { format(req, "Content-Length: ", body.len, "\r\n"); }
+    if extra_headers.len > 0 {
+        req.append(extra_headers);
+        if !ends_with(extra_headers, "\r\n") { req.append("\r\n"); }
+    }
+    req.append("\r\n");
+    if body.len > 0 { req.append(body); }
+    let sent_ok = await tls::send_async(sock.fd, ch, req[..], timeout_ms);
+    resp_headers.clear();
+    resp_body.clear();
+    if !sent_ok {
+        await tls::shutdown_async(sock.fd, ch, 1000);
+        return -1;
+    }
+
+    var raw: u8[>..] = [];
+    loop {
+        var chunk: u8[>..] = [];
+        if !(await tls::receive_async(sock.fd, ch, chunk, timeout_ms)) || chunk.len == 0 { break; }
+        raw.append(chunk[..]);
+        if raw.len > 4194304 { break; }
+    }
+    await tls::shutdown_async(sock.fd, ch, 1000);
+
+    let hdr_end = find(raw[..], "\r\n\r\n");
+    if hdr_end < 0 { return -1; }
+    let st_end = find(raw[..hdr_end], "\r\n");
+    let st_line = if st_end < 0 { raw[..hdr_end] } else { raw[..st_end] };
+    if !starts_with(st_line, "HTTP/1.") { return -1; }
+    let sp1 = find(st_line, " ");
+    if sp1 < 0 { return -1; }
+    let rest = trim(st_line[sp1 + 1..]);
+    let sp2 = find(rest, " ");
+    let code_s = if sp2 < 0 { rest } else { rest[..sp2] };
+    let code, ok = parse_int(code_s, 10);
+    if !ok || code < 100 || code > 599 { return -1; }
+    if st_end >= 0 && st_end + 2 <= hdr_end { resp_headers.append(raw[st_end + 2..hdr_end]); }
+    if hdr_end + 4 < raw.len { resp_body.append(raw[hdr_end + 4..]); }
+    return code as! i32;
+}
+
+// Value-only (`AK_FIXED`) async HTTP request descriptor — zero borrowed inputs!
+// Enables direct composition with `tasks::join2`, `tasks::timeout`, `tasks::race`, and `task_scope`!
+struct AsyncHttpCall {
+    host: u8[128] = [0; 128],
+    host_len: i32 = 0,
+    port: i32 = 0,
+    method: u8[16] = [0; 16],
+    method_len: i32 = 0,
+    target: u8[256] = [0; 256],
+    target_len: i32 = 0,
+    content_type: u8[96] = [0; 96],
+    content_type_len: i32 = 0,
+    extra_headers: u8[512] = [0; 512],
+    extra_headers_len: i32 = 0,
+    body: u8[2048] = [0; 2048],
+    body_len: i32 = 0,
+    timeout_ms: i32 = 5000,
+}
+
+fn async_http_call(host: const u8[:], port: i32, method: const u8[:], target: const u8[:],
+                   content_type: const u8[:] = "", extra_headers: const u8[:] = "",
+                   body: const u8[:] = "", timeout_ms: i32 = 5000) -> AsyncHttpCall {
+    var c = AsyncHttpCall { port: port, timeout_ms: timeout_ms, .. };
+    async_copy_fixed(c.host[..], c.host_len, host);
+    async_copy_fixed(c.method[..], c.method_len, method);
+    async_copy_fixed(c.target[..], c.target_len, target);
+    async_copy_fixed(c.content_type[..], c.content_type_len, content_type);
+    async_copy_fixed(c.extra_headers[..], c.extra_headers_len, extra_headers);
+    async_copy_fixed(c.body[..], c.body_len, body);
+    return c;
+}
+
+// Combinator-ready async HTTP/1.1 client (zero borrowed inputs -> directly usable in `tasks::join2` & `tasks::timeout`!).
+async fn client_call_async(call: AsyncHttpCall) -> AsyncResponse {
+    var resp = AsyncResponse { status: -1, .. };
+    var rh: u8[>..] = [];
+    var rb: u8[>..] = [];
+    let st = await client_request_async(
+        call.host[..call.host_len], call.port,
+        call.method[..call.method_len], call.target[..call.target_len],
+        call.content_type[..call.content_type_len], call.extra_headers[..call.extra_headers_len],
+        call.body[..call.body_len], call.timeout_ms, rh, rb);
+    resp.status = st;
+    async_copy_fixed(resp.extra_headers[..], resp.extra_headers_len, rh[..]);
+    async_copy_fixed(resp.body[..], resp.body_len, rb[..]);
+    return resp;
+}

@@ -742,5 +742,44 @@ fn main() {
     assert(mresp.status == 200 && oh.count == 1 && ob.spans.len == 1);
     assert(find(olog[..], "\"org_id\":\"orgA\"") >= 0 && find(olog[..], "\"status\":\"200\"") >= 0);
 
+    // Idiomatic `using` / `dispose()` for TcpSocket & TlsCertStore + AsyncRequest/AsyncResponse helpers
+    {
+        var ca_c: u8[>..] = []; var ca_k: u8[>..] = []; var sv_c: u8[>..] = []; var sv_k: u8[>..] = [];
+        assert(kboot_http::tls_generate_self_signed_pki("127.0.0.1", "KBoot", 3600, ca_c, ca_k, sv_c, sv_k));
+        using var tstore = kboot_http::tls_store_init(sv_c[..], sv_k[..], ca_c[..]);
+        assert(tstore.ptr != 0);
+    }
+    {
+        let ul = net::listen_tcp("127.0.0.1", 0);
+        assert(ul > 0);
+        using var lsock = kboot_http::tcp_socket_wrap(ul);
+        assert(kboot_http::tcp_socket_valid(lsock));
+        let uport = net::local_port(lsock.fd);
+        let cfd = net::connect_tcp("127.0.0.1", uport, 1000);
+        assert(cfd > 0);
+        {
+            using var csock = kboot_http::tcp_socket_wrap(cfd);
+            assert(kboot_http::tcp_socket_valid(csock));
+        }
+    }
+    {
+        var areq = kboot_http::AsyncRequest { .. };
+        var acl: i64 = 0;
+        let raw_http = "POST /v1/items/ord_42?limit=5 HTTP/1.1\r\nHost: local\r\nX-Kense-Org: orgA\r\nContent-Length: 7\r\n\r\n{\"a\":1}";
+        let hdr_e = find(raw_http, "\r\n\r\n");
+        assert(kboot_http::http_parse_raw_into_async_req(raw_http, hdr_e, areq, acl));
+        assert(acl == 7 && areq.method[..areq.method_len] == "POST");
+        assert(areq.path[..areq.path_len] == "/v1/items/ord_42" && areq.query[..areq.query_len] == "limit=5");
+        assert(areq.org_id[..areq.org_id_len] == "orgA");
+        assert(kboot_http::async_match_route("POST", "/v1/items/:id", areq));
+        assert(areq.param0[..areq.param0_len] == "ord_42");
+        assert(!kboot_http::async_match_route("GET", "/v1/items/:id", areq));
+        var aresp = kboot_http::AsyncResponse { .. };
+        kboot_http::async_resp_json(aresp, 201, "{\"ok\":true}");
+        var wire: u8[>..] = [];
+        kboot_http::http_serialize_async_response(aresp, wire);
+        assert(find(wire[..], "HTTP/1.1 201 Created") >= 0 && find(wire[..], "{\"ok\":true}") >= 0);
+    }
+
     print("kboot_http tests passed");
 }
