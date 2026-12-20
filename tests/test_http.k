@@ -687,5 +687,43 @@ fn main() {
     assert(kboot_http::handle_ops_endpoint(oreq, oresp, "khub", "1.0.0", true, "ops-tok", ocfg, omet));
     assert(oresp.status == 200 && find(oresp.body[..], "[REDACTED]") >= 0 && find(oresp.body[..], "super-secret-42") < 0);
 
+    // OpenAPI /docs + /sdk.ts + HTTP Byte-Range (206/416/304) + MockMvc TestClient
+    var ts_out: u8[>..] = [];
+    kboot_http::openapi_ts_sdk("OrdersSdk", ts_out);
+    assert(find(ts_out[..], "export class OrdersSdk") >= 0);
+    var dreq = kboot_http::Request { .. };
+    var dresp = kboot_http::Response { .. };
+    kboot_http::test_req_init(dreq, "GET", "/docs", "");
+    assert(kboot_http::handle_openapi_endpoints(dreq, dresp, "KBoot API", "1.0", "OrdersSdk") && dresp.status == 200);
+    kboot_http::test_req_init(dreq, "GET", "/sdk.ts", "");
+    assert(kboot_http::handle_openapi_endpoints(dreq, dresp, "KBoot API", "1.0", "OrdersSdk") && find(dresp.body[..], "OrdersSdk") >= 0);
+
+    let payload10 = "0123456789";
+    var rreq = kboot_http::Request { .. };
+    var rresp = kboot_http::Response { .. };
+    kboot_http::test_req_init(rreq, "GET", "/blob", "");
+    kboot_http::resp_serve_bytes_range(rreq, rresp, "text/plain", payload10, "\"v1\"");
+    assert(rresp.status == 200 && rresp.body[..] == "0123456789");
+    rreq.headers.push(kboot_http::HeaderKV { name: "If-None-Match", value: "\"v1\"" });
+    kboot_http::resp_serve_bytes_range(rreq, rresp, "text/plain", payload10, "\"v1\"");
+    assert(rresp.status == 304 && rresp.body.len == 0);
+    kboot_http::test_req_init(rreq, "GET", "/blob", "");
+    rreq.headers.push(kboot_http::HeaderKV { name: "Range", value: "bytes=2-5" });
+    kboot_http::resp_serve_bytes_range(rreq, rresp, "text/plain", payload10, "\"v1\"");
+    assert(rresp.status == 206 && rresp.body[..] == "2345");
+    kboot_http::test_req_init(rreq, "GET", "/blob", "");
+    rreq.headers.push(kboot_http::HeaderKV { name: "Range", value: "bytes=-3" });
+    kboot_http::resp_serve_bytes_range(rreq, rresp, "text/plain", payload10, "\"v1\"");
+    assert(rresp.status == 206 && rresp.body[..] == "789");
+    kboot_http::test_req_init(rreq, "GET", "/blob", "");
+    rreq.headers.push(kboot_http::HeaderKV { name: "Range", value: "bytes=99-120" });
+    kboot_http::resp_serve_bytes_range(rreq, rresp, "text/plain", payload10, "\"v1\"");
+    assert(rresp.status == 416);
+
+    assert(kboot_http::test_dispatch_assert(rreq, 200, "\"ok\":true", rresp) { q, s =>
+        let _ = q;
+        kboot_http::resp_json(s, 200, "{\"ok\":true}");
+    });
+
     print("kboot_http tests passed");
 }

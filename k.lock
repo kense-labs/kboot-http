@@ -1,10 +1,10 @@
 KLOCK	1
 project	kboot_http	.	0.5.0	0b7d660fc7bc3343a629b528dc9e47531ddc4546c21ae0abce4afa72abd8b5f8
 path	kboot_ddd	../kboot-ddd	0.5.0		41ef912613abd9d3c892e352e48cf0e0fab65398c3fb1cdb5106e6e99270c72a	
-path	kboot_config	../kboot-config	0.5.0		c8d5a9e2740720891d5ae33e5cbaa6600309d246b60198b0c7c69ef661a65d49	
+path	kboot_config	../kboot-config	0.5.0		460d377dbab840b6d3ff6e0508eda88c6b84c82543434ea02773aaaa80c03a61	
 path	kboot_validation	../kboot-validation	0.5.0		7748b3f78bf509a3fca17fc9033f4e64778355b9981c45182013e145cdf6f094	
 edge	0	1	run	
 edge	0	2	run	
 edge	0	3	run	
 edge	3	1	run	
-checksum	87f0115918bb5cbb7a8419af8caeeb71811d93f3216494e2c0e81afdbb968b3c
+checksum	4dfac61dcc00982ca52a4aed81251293c544ccbae3662245902e10d9d211d1e8
