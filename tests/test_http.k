@@ -965,5 +965,73 @@ fn main() {
         var bomb_out: u8[>..] = [];
         assert(kboot_http::gzip_decompress_safe(comp_body[..], 64, bomb_out) < 0);
     }
+
+    // Real peer_addr extraction (`trust_proxy=false`) + Async SSE & Chunked Transfer-Encoding Streaming
+    {
+        let lsrv = net::listen_tcp("127.0.0.1", 0);
+        assert(lsrv > 0);
+        defer net::close(lsrv);
+        let lport = net::local_port(lsrv);
+
+        // 1. Peer IP resolved from socket when trust_proxy=false
+        {
+            let cfd = net::connect_tcp("127.0.0.1", lport, 1000);
+            let sfd = net::accept(lsrv, 1000);
+            assert(cfd > 0 && sfd > 0);
+            defer net::close(cfd);
+            defer net::close(sfd);
+            var rq_ip = kboot_http::RequestSync { .. };
+            let cfg_no_proxy = kboot_http::ServerConfig { trust_proxy: false, .. };
+            kboot_http::apply_trusted_proxy_ip(sfd, rq_ip, cfg_no_proxy);
+            assert(rq_ip.remote_ip[..] == "127.0.0.1");
+        }
+
+        // 2. AsyncSseStream multi-line CRLF-safe events + keepalive
+        {
+            let cfd = net::connect_tcp("127.0.0.1", lport, 1000);
+            let sfd = net::accept(lsrv, 1000);
+            assert(cfd > 0 && sfd > 0);
+            defer net::close(cfd);
+            {
+                using var sse = kboot_http::sse_begin_async(sfd, "https://app.kense.ai", "https://app.kense.ai", 1000).join();
+                assert(sse.open);
+                assert(kboot_http::sse_send_async(sse, "token", "hello\nworld", "ev-1").join());
+                assert(kboot_http::sse_keepalive_async(sse).join());
+            }
+            net::close(sfd);
+            var raw_sse: u8[>..] = [];
+            while net::read(cfd, raw_sse, 2048) > 0 {}
+            assert(raw_sse.len > 0);
+            assert(find(raw_sse[..], "Content-Type: text/event-stream") >= 0);
+            assert(find(raw_sse[..], "Access-Control-Allow-Origin: https://app.kense.ai") >= 0);
+            assert(find(raw_sse[..], "id: ev-1\nevent: token\ndata: hello\ndata: world\n\n") >= 0);
+            assert(find(raw_sse[..], ": keepalive\n\n") >= 0);
+        }
+
+        // 3. AsyncChunkedStream hex framing + RAII auto-termination (`0\r\n\r\n`) + round-trip decode
+        {
+            let cfd = net::connect_tcp("127.0.0.1", lport, 1000);
+            let sfd = net::accept(lsrv, 1000);
+            assert(cfd > 0 && sfd > 0);
+            defer net::close(cfd);
+            {
+                using var ch = kboot_http::chunked_begin_async(sfd, 200, "application/x-ndjson", 1000).join();
+                assert(ch.open);
+                assert(kboot_http::chunked_write_async(ch, "{\"seq\":1}\n").join());
+                assert(kboot_http::chunked_write_async(ch, "{\"seq\":2}\n").join());
+                // Drop scope without calling chunked_end_async -> dispose() sends `0\r\n\r\n`!
+            }
+            net::close(sfd);
+            var raw_ch: u8[>..] = [];
+            while net::read(cfd, raw_ch, 2048) > 0 {}
+            assert(raw_ch.len > 0);
+            let hdr_end = find(raw_ch[..], "\r\n\r\n");
+            assert(hdr_end > 0 && find(raw_ch[..hdr_end], "Transfer-Encoding: chunked") >= 0);
+            var decoded: u8[>..] = [];
+            var consumed: i64 = 0;
+            assert(kboot_http::decode_chunked_consumed(raw_ch[hdr_end + 4..], decoded, consumed));
+            assert(decoded[..] == "{\"seq\":1}\n{\"seq\":2}\n");
+        }
+    }
     print("kboot_http tests passed");
 }

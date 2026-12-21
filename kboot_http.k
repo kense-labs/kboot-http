@@ -3357,8 +3357,8 @@ fn write_response_fast(fd: i64, resp: const ResponseSync&, keep_alive: bool, wir
 // Fast non-blocking Keep-Alive + Pipelined request step with O(1) cursor and coalesced response buffering.
 // Uses rightmost X-Forwarded-For hop appended by trusted reverse proxy (prevents client-spoofed leftmost IP).
 fn apply_trusted_proxy_ip(fd: i64, req: RequestSync&, cfg: const ServerConfig&) {
-    let _ = fd;
-    // shortcut: keeps default remote_ip when trust_proxy=false because k v0.4.1 libtcc lacks _k_net_peer_addr, upgrade to net::peer_addr when kcl runtime exports it
+    var peer_host: u8[>..] = []; var peer_port: i32 = 0;
+    if fd > 0 && net::peer_addr(fd, peer_host, peer_port) && peer_host.len > 0 { req.remote_ip = kboot_ddd::clip(peer_host[..], 63); }
     if !cfg.trust_proxy { return; }
     let xff = req_header_last(req, "X-Forwarded-For");
     if xff.len > 0 {
@@ -6873,4 +6873,166 @@ fn resp_compress_gzip(req: const Request&, resp: Response&, min_bytes: i64 = 512
 fn gzip_decompress_safe(src: const u8[:], max_output: i64, out: u8[>..]&) -> i64 {
     let cap = if max_output <= 0 { 1048576 } else if max_output > 16777216 { 16777216 } else { max_output };
     return gzip::decompress(src, cap, out);
+}
+
+// ---------------------------------------------------------------------------
+// Async-First Server-Sent Events (`AsyncSseStream`) & HTTP/1.1 Chunked
+// Transfer-Encoding Streaming (`AsyncChunkedStream`) with `using` RAII Guards
+// ---------------------------------------------------------------------------
+
+struct AsyncSseStream {
+    sock: i64 = -1,
+    open: bool = false,
+    timeout_ms: i32 = 5000,
+}
+
+fn dispose(s: AsyncSseStream&) {
+    s.open = false;
+    s.sock = -1;
+}
+
+async fn sse_begin_async(sock: i64, origin: const u8[:], allow_origins: const u8[:],
+                         timeout_ms: i32 = 5000) -> AsyncSseStream {
+    if sock <= 0 { return AsyncSseStream { .. }; }
+    var hdr: u8[>..] = [];
+    hdr.append("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n");
+    hdr.append("Cache-Control: no-cache, no-transform\r\nConnection: close\r\nX-Accel-Buffering: no\r\n");
+    if origin.len > 0 && allow_origins.len > 0 && !has_ctl_header_char(origin) {
+        if allow_origins == "*" {
+            hdr.append("Access-Control-Allow-Origin: *\r\n");
+        } else if find(allow_origins, origin) >= 0 {
+            hdr.append("Access-Control-Allow-Origin: ");
+            hdr.append(origin);
+            hdr.append("\r\nVary: Origin\r\n");
+        }
+    }
+    hdr.append("\r\n");
+    if (await net::write_async(sock, hdr[..], timeout_ms)) != hdr.len {
+        return AsyncSseStream { .. };
+    }
+    return AsyncSseStream { sock: sock, open: true, timeout_ms: timeout_ms };
+}
+
+async fn sse_send_async(s: AsyncSseStream&, event_name: const u8[:], data: const u8[:],
+                        event_id: const u8[:] = "") -> bool {
+    if !s.open || s.sock <= 0 { return false; }
+    var frame: u8[>..] = [];
+    if event_id.len > 0 && !has_ctl_header_char(event_id) {
+        frame.append("id: ");
+        frame.append(event_id);
+        frame.push('\n');
+    }
+    if event_name.len > 0 && !has_ctl_header_char(event_name) {
+        frame.append("event: ");
+        frame.append(event_name);
+        frame.push('\n');
+    }
+    // Split multi-line payloads into RFC-compliant `data: ...` lines (prevents header/frame injection).
+    var pos: i64 = 0;
+    loop {
+        frame.append("data: ");
+        var line_end = pos;
+        while line_end < data.len && data[line_end] != '\n' && data[line_end] != '\r' {
+            line_end += 1;
+        }
+        frame.append(data[pos..line_end]);
+        frame.push('\n');
+        pos = line_end;
+        if pos >= data.len { break; }
+        if data[pos] == '\r' && pos + 1 < data.len && data[pos + 1] == '\n' {
+            pos += 2;
+        } else {
+            pos += 1;
+        }
+        if pos >= data.len { break; }
+    }
+    frame.push('\n');
+    if (await net::write_async(s.sock, frame[..], s.timeout_ms)) != frame.len {
+        s.open = false;
+        return false;
+    }
+    return true;
+}
+
+async fn sse_keepalive_async(s: AsyncSseStream&) -> bool {
+    if !s.open || s.sock <= 0 { return false; }
+    let ping = ": keepalive\n\n";
+    if (await net::write_async(s.sock, ping, s.timeout_ms)) != ping.len {
+        s.open = false;
+        return false;
+    }
+    return true;
+}
+
+struct AsyncChunkedStream {
+    sock: i64 = -1,
+    open: bool = false,
+    finished: bool = false,
+    timeout_ms: i32 = 5000,
+}
+
+fn push_hex_len(n: i64, out: u8[>..]&) {
+    let hex = "0123456789abcdef";
+    var tmp: u8[16] = [0; 16];
+    var len: i64 = 0;
+    var v = n;
+    if v <= 0 {
+        out.push('0');
+        return;
+    }
+    while v > 0 && len < 16 {
+        tmp[len] = hex[(v & 15) as i64];
+        v = v >> 4;
+        len += 1;
+    }
+    var i = len;
+    while i > 0 {
+        i -= 1;
+        out.push(tmp[i]);
+    }
+}
+
+async fn chunked_begin_async(sock: i64, status: i32 = 200,
+                             content_type: const u8[:] = "application/x-ndjson",
+                             timeout_ms: i32 = 5000) -> AsyncChunkedStream {
+    if sock <= 0 || has_ctl_header_char(content_type) { return AsyncChunkedStream { .. }; }
+    var hdr: u8[>..] = [];
+    format(hdr, "HTTP/1.1 ", status, " ", status_reason(status), "\r\nContent-Type: ", content_type,
+           "\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+    if (await net::write_async(sock, hdr[..], timeout_ms)) != hdr.len {
+        return AsyncChunkedStream { .. };
+    }
+    return AsyncChunkedStream { sock: sock, open: true, finished: false, timeout_ms: timeout_ms };
+}
+
+async fn chunked_write_async(s: AsyncChunkedStream&, chunk: const u8[:]) -> bool {
+    if !s.open || s.finished || s.sock <= 0 { return false; }
+    if chunk.len == 0 { return true; }
+    var frame: u8[>..] = [];
+    push_hex_len(chunk.len, frame);
+    frame.append("\r\n");
+    frame.append(chunk);
+    frame.append("\r\n");
+    if (await net::write_async(s.sock, frame[..], s.timeout_ms)) != frame.len {
+        s.open = false;
+        return false;
+    }
+    return true;
+}
+
+async fn chunked_end_async(s: AsyncChunkedStream&) -> bool {
+    if !s.open || s.finished || s.sock <= 0 { return false; }
+    s.open = false;
+    s.finished = true;
+    let term = "0\r\n\r\n";
+    return (await net::write_async(s.sock, term, s.timeout_ms)) == term.len;
+}
+
+fn dispose(s: AsyncChunkedStream&) {
+    if s.open && !s.finished && s.sock > 0 {
+        s.open = false;
+        s.finished = true;
+        let _ = net::write_all(s.sock, "0\r\n\r\n");
+    }
+    s.sock = -1;
 }
