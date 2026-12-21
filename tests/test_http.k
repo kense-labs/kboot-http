@@ -12,15 +12,15 @@ struct DummyCtx {
     tag: i64 = 0,
 }
 
-@kboot_http::Get("/v1/ctx-ping")
-fn kboot_routes::ctx_ping(ctx: DummyCtx&, req: kboot_http::Request&, resp: kboot_http::Response&) {
+@kboot_http::GetSync("/v1/ctx-ping")
+fn kboot_routes::ctx_ping(ctx: DummyCtx&, req: kboot_http::RequestSync&, resp: kboot_http::ResponseSync&) {
     let _ = req;
     ctx.tag += 1;
     kboot_http::resp_json(resp, 200, "{\"ctx\":true}");
 }
 
-@kboot_http::Get("/v1/workspaces/{id}/channels/{channel}")
-fn show_channel(req: kboot_http::Request&, resp: kboot_http::Response&) {
+@kboot_http::GetSync("/v1/workspaces/{id}/channels/{channel}")
+fn show_channel(req: kboot_http::RequestSync&, resp: kboot_http::ResponseSync&) {
     let ws = kboot_http::req_param(req, "id");
     let ch = kboot_http::req_param(req, "channel");
     var q: u8[>..] = [];
@@ -30,27 +30,125 @@ fn show_channel(req: kboot_http::Request&, resp: kboot_http::Response&) {
     kboot_http::resp_json(resp, 200, body[..]);
 }
 
-@kboot_http::Post("/v1/echo")
-fn echo_handler(req: kboot_http::Request&, resp: kboot_http::Response&) {
+@kboot_http::PostSync("/v1/echo")
+fn echo_handler(req: kboot_http::RequestSync&, resp: kboot_http::ResponseSync&) {
     kboot_http::resp_json(resp, 201, req.body[..]);
 }
 
-fn dispatch(req: kboot_http::Request&, resp: kboot_http::Response&) {
-    const for <Name, Handler, Meta> in decorated<kboot_http::Get, namespace ::> {
+fn dispatch(req: kboot_http::RequestSync&, resp: kboot_http::ResponseSync&) {
+    const for <Name, Handler, Meta> in decorated<kboot_http::GetSync, namespace ::> {
         if !resp.handled && kboot_http::match_route("GET", Meta.path, req) {
             Handler(req, resp);
         }
     }
-    const for <Name, Handler, Meta> in decorated<kboot_http::Post, namespace ::> {
+    const for <Name, Handler, Meta> in decorated<kboot_http::PostSync, namespace ::> {
         if !resp.handled && kboot_http::match_route("POST", Meta.path, req) {
             Handler(req, resp);
         }
     }
 }
 
+
+struct AsyncDemoCtx {
+    api_token: u8[..63] = "secret-tok",
+}
+
+@kboot_http::AuthGuard
+async fn kboot_middleware::test_auth_guard(ctx: const AsyncDemoCtx&, req: kboot_http::Request&,
+                                           resp: kboot_http::Response&, min_role: const u8[:]) -> bool {
+    await yield_now();
+    let tok = req.bearer_token();
+    if tok != ctx.api_token[..] {
+        let _ = resp.error(kboot_ddd::err_unauthorized("missing or invalid bearer token"));
+        return false;
+    }
+    if min_role.len > 0 && min_role == "superadmin" {
+        let _ = resp.error(kboot_ddd::err_forbidden("insufficient role"));
+        return false;
+    }
+    return true;
+}
+
+@kboot_http::Get("/v1/async-orders/{id}")
+@kboot_http::RequireAuth
+@kboot_http::CacheControl("private, max-age=10")
+@kboot_http::OpenApi("Get order async", "Orders")
+async fn kboot_routes::get_async_order(ctx: const AsyncDemoCtx&, req: kboot_http::Request&, resp: kboot_http::Response&) {
+    let _ = ctx;
+    await yield_now();
+    let id = req.param("id");
+    let page = req.query_int("page", 1);
+    var out: u8[>..] = [];
+    format(out, "{\"id\":\"", id, "\",\"page\":", page, "}");
+    let _ = resp.json(200, out[..]);
+}
+
+@kboot_http::Post("/v1/async-orders")
+@kboot_http::RequireRole("operator")
+@kboot_http::Throttle(2, 60000)
+@kboot_http::OpenApi("Create order async", "Orders")
+async fn kboot_routes::create_async_order(ctx: const AsyncDemoCtx&, req: kboot_http::Request&, resp: kboot_http::Response&) {
+    let _ = ctx;
+    await yield_now();
+    var dto = BindDto { .. };
+    if !kboot_http::bind_json(req, resp, dto) { return; }
+    let _ = resp.json_struct(201, dto);
+}
+
+async fn run_async_first_http_tests() -> bool {
+    let ctx = AsyncDemoCtx { api_token: "secret-tok" };
+    using var rl = kboot_http::throttle_limiter_new();
+    using var mh = kboot_http::metrics_handle_new();
+
+    // 1. Unauthorized fails closed via @AuthGuard -> 401
+    {
+        using var req = kboot_http::make_request("GET", "/v1/async-orders/ord_7?page=3");
+        using var resp = kboot_http::Response { .. };
+        assert(await kboot_http::dispatch_routes_guarded(ctx, rl, mh, req, resp));
+        assert(resp.status == 401);
+    }
+
+    // 2. Authorized GET captures named {id}, query_int, Cache-Control, security headers
+    {
+        using var req = kboot_http::make_request("GET", "/v1/async-orders/ord_7?page=3");
+        kboot_http::req_set_header(req, "Authorization", "Bearer secret-tok");
+        using var resp = kboot_http::Response { .. };
+        assert(await kboot_http::dispatch_routes_guarded(ctx, rl, mh, req, resp));
+        assert(resp.status == 200);
+        var b: u8[>..] = [];
+        let _ = kboot_http::resp_body_copy(resp, b);
+        assert(b[..] == "{\"id\":\"ord_7\",\"page\":3}");
+        assert(find(resp.extra_headers[..resp.extra_headers_len], "Cache-Control: private, max-age=10") >= 0);
+    }
+
+    // 3. POST bind_json + json_struct + @Throttle(2, 60000) -> 201, 201, then 429!
+    for i in 3 {
+        using var req = kboot_http::make_request("POST", "/v1/async-orders", "{\"name\":\"alice\",\"age\":30}");
+        kboot_http::req_set_header(req, "Authorization", "Bearer secret-tok");
+        using var resp = kboot_http::Response { .. };
+        assert(await kboot_http::dispatch_routes_guarded(ctx, rl, mh, req, resp));
+        if i < 2 {
+            assert(resp.status == 201);
+        } else {
+            assert(resp.status == 429);
+        }
+    }
+
+    // 4. OpenAPI & route manifest include BOTH async (@Get/@Post) and sync (@GetSync) routes!
+    var oa: u8[>..] = [];
+    kboot_http::openapi_json("TestAPI", "1.0.0", oa);
+    assert(find(oa[..], "/v1/async-orders/{id}") >= 0 && find(oa[..], "/v1/ctx-ping") >= 0);
+
+    var prom: u8[>..] = [];
+    kboot_http::metrics_handle_prometheus(mh, prom);
+    assert(find(prom[..], "kboot_http_requests_total 5") >= 0);
+    assert(find(prom[..], "kboot_http_rate_limited_total 1") >= 0);
+    return true;
+}
+
 fn main() {
     // 1. Unit test route matching (:param, {param}, wildcard)
-    var req = kboot_http::Request { .. };
+    var req = kboot_http::RequestSync { .. };
     req.method = "GET";
     req.path = "/v1/files/ws_1/docs/sub/report.md";
     assert(kboot_http::match_route("GET", "/v1/files/{ws}/*filepath", req));
@@ -83,7 +181,7 @@ fn main() {
     assert(find(raw1, "Vary: Origin") >= 0);
 
     // Wildcard CORS must NEVER reflect arbitrary Origin with Allow-Credentials: true
-    var wc_resp = kboot_http::Response { .. };
+    var wc_resp = kboot_http::ResponseSync { .. };
     kboot_http::resp_apply_cors(wc_resp, "https://evil.example", "*");
     var saw_wc_star = false;
     var saw_wc_creds = false;
@@ -94,7 +192,7 @@ fn main() {
     assert(saw_wc_star && !saw_wc_creds);
 
     // CRLF header injection stripped in resp_set_header & bare LF smuggling rejected in parser
-    var crlf_resp = kboot_http::Response { .. };
+    var crlf_resp = kboot_http::ResponseSync { .. };
     kboot_http::resp_set_header(crlf_resp, "X-Test", "ok\r\nSet-Cookie: evil=1");
     assert(find(crlf_resp.headers[0].value[..], "\r") < 0 && find(crlf_resp.headers[0].value[..], "\n") < 0);
 
@@ -112,7 +210,7 @@ fn main() {
     assert(kboot_http::rt_add(rt_sec, "DELETE", "/v1/item", 99));
     assert(kboot_http::rt_add(rt_sec, "GET", "/v1/items/{id}", 42));
     assert(!kboot_http::rt_add(rt_sec, "PROPFIND", "/v1/item", 77));
-    var rq_bogus = kboot_http::Request { method: "DXXXXX", path: "/v1/item", .. };
+    var rq_bogus = kboot_http::RequestSync { method: "DXXXXX", path: "/v1/item", .. };
     assert(kboot_http::rt_match(rt_sec, rq_bogus) < 0);
 
     // Path normalization: %2F does not forge segments, %252F is single-decoded, // & trailing / collapse, %0d%0a rejected
@@ -120,10 +218,10 @@ fn main() {
     assert(!kboot_http::normalize_request_path("/v1/a%0d%0aX:1", np));
     assert(kboot_http::normalize_request_path("//v1//item/", np) && np[..] == "/v1/item");
     assert(kboot_http::normalize_request_path("/v1/items/a%2Fb", np) && np[..] == "/v1/items/a%2Fb");
-    var rq_pct = kboot_http::Request { method: "GET", path: "/v1/items/a%252Fb", .. };
+    var rq_pct = kboot_http::RequestSync { method: "GET", path: "/v1/items/a%252Fb", .. };
     assert(kboot_http::rt_match(rt_sec, rq_pct) == 42);
     assert(kboot_http::req_param(rq_pct, "id") == "a%2Fb"); // single decode only!
-    var rq_slash = kboot_http::Request { method: "GET", path: "/v1/items/a%2Fb", .. };
+    var rq_slash = kboot_http::RequestSync { method: "GET", path: "/v1/items/a%2Fb", .. };
     assert(kboot_http::match_route("GET", "/v1/items/{id}", rq_slash));
     assert(kboot_http::req_param(rq_slash, "id") == "a/b");
 
@@ -145,7 +243,7 @@ fn main() {
     // Test SSE streaming frame
     let c3 = net::connect_tcp("127.0.0.1", port, 1000);
     let p3 = net::accept(listener, 1000);
-    var sse_resp = kboot_http::Response { .. };
+    var sse_resp = kboot_http::ResponseSync { .. };
     assert(kboot_http::sse_begin(p3, "https://kspace.kense.ai", "*", sse_resp));
     assert(kboot_http::sse_send(p3, "wake", "{\"kinds\":[\"message\"]}"));
     assert(kboot_http::sse_keepalive(p3));
@@ -181,24 +279,24 @@ fn main() {
     assert(kboot_http::rt_add(rt, "GET", "/v1/users/me", 10));
     assert(kboot_http::rt_add(rt, "GET", "/v1/users/{id}", 20));
     assert(kboot_http::rt_add(rt, "POST", "/v1/users/{id}", 30));
-    var rq_static = kboot_http::Request { method: "GET", path: "/v1/users/me", .. };
+    var rq_static = kboot_http::RequestSync { method: "GET", path: "/v1/users/me", .. };
     assert(kboot_http::rt_match(rt, rq_static) == 10);
-    var rq_param = kboot_http::Request { method: "GET", path: "/v1/users/usr_99", .. };
+    var rq_param = kboot_http::RequestSync { method: "GET", path: "/v1/users/usr_99", .. };
     assert(kboot_http::rt_match(rt, rq_param) == 20);
     assert(kboot_http::req_param(rq_param, "id") == "usr_99");
-    var rq_post = kboot_http::Request { method: "POST", path: "/v1/users/usr_99", .. };
+    var rq_post = kboot_http::RequestSync { method: "POST", path: "/v1/users/usr_99", .. };
     assert(kboot_http::rt_match(rt, rq_post) == 30);
-    var sec_resp = kboot_http::Response { .. };
+    var sec_resp = kboot_http::ResponseSync { .. };
     kboot_http::resp_security_headers(sec_resp);
     assert(sec_resp.headers.len == 4);
 
     // Test RFC 9110 ETag / 304 Not Modified, 405 Allow, & Structured JSON Access Log
-    var rq_etag = kboot_http::Request { method: "GET", path: "/v1/items", trace_id: "trc_ga1", .. };
+    var rq_etag = kboot_http::RequestSync { method: "GET", path: "/v1/items", trace_id: "trc_ga1", .. };
     rq_etag.headers.push(kboot_http::HeaderKV { name: "If-None-Match", value: "\"v1-abc\"" });
-    var rs_etag = kboot_http::Response { .. };
+    var rs_etag = kboot_http::ResponseSync { .. };
     assert(kboot_http::resp_etag_check(rq_etag, rs_etag, "\"v1-abc\""));
     assert(rs_etag.status == 304);
-    var rs_405 = kboot_http::Response { .. };
+    var rs_405 = kboot_http::ResponseSync { .. };
     kboot_http::resp_method_not_allowed(rs_405, "GET, HEAD");
     assert(rs_405.status == 405);
     var alog: u8[>..] = [];
@@ -243,26 +341,26 @@ fn main() {
     defer kboot_http::rt_free(bt_rt);
     assert(kboot_http::rt_add(bt_rt, "GET", "/users/me", 1));
     assert(kboot_http::rt_add(bt_rt, "GET", "/users/:id/settings", 2));
-    var bt_req = kboot_http::Request { method: "GET", path: "/users/me/settings", .. };
+    var bt_req = kboot_http::RequestSync { method: "GET", path: "/users/me/settings", .. };
     assert(kboot_http::rt_match(bt_rt, bt_req) == 2);
     assert(kboot_http::req_param(bt_req, "id") == "me");
 
     // Rightmost XFF hop prevents spoofing leftmost client IP
-    var xff_req = kboot_http::Request { .. };
+    var xff_req = kboot_http::RequestSync { .. };
     xff_req.headers.push(kboot_http::HeaderKV { name: "X-Forwarded-For", value: "1.1.1.1, 10.0.0.5" });
     var tcfg = kboot_http::ServerConfig { trust_proxy: true, .. };
     kboot_http::apply_trusted_proxy_ip(-1, xff_req, tcfg);
     assert(xff_req.remote_ip[..] == "10.0.0.5");
 
     // Cookie > 511B must NOT silently drop HttpOnly; Secure
-    var ck_resp = kboot_http::Response { .. };
+    var ck_resp = kboot_http::ResponseSync { .. };
     var big_v: u8[>..] = [];
     for _ in 505 { big_v.push('a'); }
     kboot_http::resp_set_cookie(ck_resp, "sid", big_v[..], "/", 3600, true, true, "Strict");
     assert(ck_resp.headers.len == 0);
 
     // Vary exact token match & HEAD/204/304 wire serialization
-    var v_resp = kboot_http::Response { .. };
+    var v_resp = kboot_http::ResponseSync { .. };
     kboot_http::resp_append_vary(v_resp, "Accept-Encoding");
     kboot_http::resp_append_vary(v_resp, "Accept");
     assert(v_resp.headers[0].value[..] == "Accept-Encoding, Accept");
@@ -270,7 +368,7 @@ fn main() {
     var hw: u8[>..] = [];
     kboot_http::append_response_wire_opts(v_resp, true, true, hw);
     assert(find(hw[..], "Content-Length: 8\r\n") >= 0 && find(hw[..], "{\"ok\":1}") < 0);
-    var r204 = kboot_http::Response { .. };
+    var r204 = kboot_http::ResponseSync { .. };
     kboot_http::resp_empty(r204, 204);
     var w204: u8[>..] = [];
     kboot_http::append_response_wire_opts(r204, true, false, w204);
@@ -283,7 +381,7 @@ fn main() {
     assert(kboot_http::decode_chunked_status("0\r\nNotAHeader\r\n\r\n", 1024, ch_out, ch_cons) == -1);
 
     // Pass-3 regressions: multi-line XFF, request-line space smuggling, client extra_headers CRLF/bare-CR, resp_set_header framing/CT, literal param-like route match
-    var xff2 = kboot_http::Request { .. };
+    var xff2 = kboot_http::RequestSync { .. };
     xff2.headers.push(kboot_http::HeaderKV { name: "X-Forwarded-For", value: "9.9.9.9" });
     xff2.headers.push(kboot_http::HeaderKV { name: "X-Forwarded-For", value: "10.0.0.8" });
     kboot_http::apply_trusted_proxy_ip(-1, xff2, tcfg);
@@ -294,13 +392,13 @@ fn main() {
     var cbody: u8[>..] = [];
     assert(kboot_http::client_request("127.0.0.1", 1, "GET", "/", "", "\r\nX-Evil: 1", "", 50, chdr, cbody) == -1);
     assert(kboot_http::client_request("127.0.0.1", 1, "GET", "/", "", "X-A: 1\rX-B: 2\r\n", "", 50, chdr, cbody) == -1);
-    var hdr_resp = kboot_http::Response { .. };
+    var hdr_resp = kboot_http::ResponseSync { .. };
     kboot_http::resp_set_header(hdr_resp, "Content-Length", "999");
     kboot_http::resp_set_header(hdr_resp, "Transfer-Encoding", "chunked");
     kboot_http::resp_set_header(hdr_resp, "Connection", "close");
     kboot_http::resp_set_header(hdr_resp, "Content-Type", "text/plain; charset=utf-8");
     assert(hdr_resp.headers.len == 0 && hdr_resp.content_type[..] == "text/plain; charset=utf-8");
-    var lit_param_req = kboot_http::Request { method: "GET", path: "/users/:id", .. };
+    var lit_param_req = kboot_http::RequestSync { method: "GET", path: "/users/:id", .. };
     assert(kboot_http::match_route("GET", "/users/:id", lit_param_req));
     assert(kboot_http::req_param(lit_param_req, "id") == ":id");
 
@@ -314,17 +412,17 @@ fn main() {
     let mp_raw = "--b\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\nContent-Type: text/plain\n\nContent-Disposition: form-data; name=\"f\"; filename=\"x.html\"\nContent-Type: text/html\r\n\r\n<svg/>\n--b--";
     assert(kboot_http::parse_multipart("multipart/form-data; boundary=b", mp_raw, mp_form));
     assert(mp_form.parts.len == 1 && mp_form.parts[0].filename[..] == "a.txt" && mp_form.parts[0].content_type[..] == "text/plain");
-    var sec_r = kboot_http::Response { .. };
+    var sec_r = kboot_http::ResponseSync { .. };
     kboot_http::resp_set_header(sec_r, "Transfer-Encoding ", "chunked");
     kboot_http::resp_set_cookie(sec_r, "a=b", "1", "/", -1, true, true, "Lax");
     assert(sec_r.headers.len == 0);
     kboot_http::resp_apply_cors(sec_r, "", "https://app.example.com");
     assert(sec_r.headers.len == 1 && sec_r.headers[0].name[..] == "Vary" && sec_r.headers[0].value[..] == "Origin");
-    var mc_req = kboot_http::Request { .. };
+    var mc_req = kboot_http::RequestSync { .. };
     mc_req.headers.push(kboot_http::HeaderKV { name: "Cookie", value: "a=1" });
     mc_req.headers.push(kboot_http::HeaderKV { name: "Cookie", value: "sid=xyz" });
     assert(kboot_http::req_cookie(mc_req, "sid") == "xyz");
-    var r103 = kboot_http::Response { status: 103, .. };
+    var r103 = kboot_http::ResponseSync { status: 103, .. };
     var w103: u8[>..] = [];
     kboot_http::append_response_wire_opts(r103, true, false, w103);
     assert(find(w103[..], "Content-Length:") < 0);
@@ -363,7 +461,7 @@ fn main() {
     var enc: u8[>..] = [];
     kboot_http::url_encode("a b+c/d~_.-1", enc);
     assert(enc[..] == "a%20b%2Bc%2Fd~_.-1");
-    var r_red = kboot_http::Response { .. };
+    var r_red = kboot_http::ResponseSync { .. };
     kboot_http::resp_redirect(r_red, 302, "/login");
     assert(r_red.status == 302);
     var dec_c: u8[>..] = [];
@@ -382,18 +480,18 @@ fn main() {
     assert(kboot_http::mime_for_path("a.txt") == "text/plain; charset=utf-8");
     assert(kboot_http::mime_for_path("a.bin") == "application/octet-stream");
 
-    var bj_req = kboot_http::Request { body: "{\"name\":\"alice\",\"age\":30}", .. };
-    var bj_resp = kboot_http::Response { .. };
+    var bj_req = kboot_http::RequestSync { body: "{\"name\":\"alice\",\"age\":30}", .. };
+    var bj_resp = kboot_http::ResponseSync { .. };
     var bj_dto = BindDto { .. };
     assert(kboot_http::bind_json(bj_req, bj_resp, bj_dto) && bj_dto.name[..] == "alice" && bj_dto.age == 30);
-    var bf_req = kboot_http::Request { body: "name=bob&age=25", .. };
+    var bf_req = kboot_http::RequestSync { body: "name=bob&age=25", .. };
     var bf_dto = BindDto { .. };
     assert(kboot_http::bind_form(bf_req, bf_dto) == 2 && bf_dto.name[..] == "bob" && bf_dto.age == 25);
 
     var dctx = DummyCtx { .. };
-    var drq = kboot_http::Request { method: "GET", path: "/v1/ctx-ping", .. };
-    var drs = kboot_http::Response { .. };
-    assert(kboot_http::dispatch_routes(dctx, drq, drs) && dctx.tag == 1 && drs.status == 200);
+    var drq = kboot_http::RequestSync { method: "GET", path: "/v1/ctx-ping", .. };
+    var drs = kboot_http::ResponseSync { .. };
+    assert(kboot_http::dispatch_routes_sync(dctx, drq, drs) && dctx.tag == 1 && drs.status == 200);
 
     // reactor_attach_raw + fast_send_200_json + read_request_fast + write_response_fast + serve_step_fast
     let fl = net::listen_tcp("127.0.0.1", 0);
@@ -407,7 +505,7 @@ fn main() {
     let fc1 = net::connect_tcp("127.0.0.1", net::local_port(fl2), 1000);
     let fp1 = net::accept(fl2, 1000);
     assert(net::write_all(fc1, "GET /items?a=1&b=2 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nAuthorization: Bearer tok99\r\nOrigin: https://app.example\r\nX-Request-Id: req-7\r\nCookie: sid=abc; theme=dark\r\n\r\n"));
-    var frq = kboot_http::Request { .. };
+    var frq = kboot_http::RequestSync { .. };
     var fraw: u8[>..] = [];
     var fka = false; var fov0: i64 = -1; var fov1: i64 = -1;
     var fscfg = kboot_http::ServerConfig { keepalive_enabled: true, .. };
@@ -442,7 +540,7 @@ fn main() {
             } else { assert(term[..]=="s" && !found_limit); }
         }
     }
-    var frs = kboot_http::Response { .. };
+    var frs = kboot_http::ResponseSync { .. };
     kboot_http::resp_json(frs, 200, "{\"fast\":true}");
     var fw_buf: u8[>..] = [];
     assert(kboot_http::write_response_fast(fp1, frs, true, fw_buf));
@@ -454,7 +552,7 @@ fn main() {
     let fp2 = net::accept(fl2, 1000);
     assert(net::write_all(fc2, "POST /up HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nhi"));
     assert(net::poll_read(fp2, 500) > 0);
-    var sf_raw: u8[>..] = []; var sf_wire: u8[>..] = []; var sf_rq = kboot_http::Request { .. }; var sf_rs = kboot_http::Response { .. };
+    var sf_raw: u8[>..] = []; var sf_wire: u8[>..] = []; var sf_rq = kboot_http::RequestSync { .. }; var sf_rs = kboot_http::ResponseSync { .. };
     assert(kboot_http::serve_step_fast(fp2, fscfg, sf_raw, sf_wire, sf_rq, sf_rs) { rq, rs =>
         let _ = rq; kboot_http::resp_json(rs, 200, "{\"up\":true}");
     } == 1);
@@ -521,7 +619,7 @@ fn main() {
     let fp_tp = net::accept(fl2, 1000);
     assert(net::write_all(fc_tp, "OPTIONS /v1/x HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://app.example\r\nX-Forwarded-For: 1.1.1.1, 2.2.2.2\r\n\r\n"));
     assert(net::poll_read(fp_tp, 500) > 0);
-    var tp_raw: u8[>..] = []; var tp_wire: u8[>..] = []; var tp_rq = kboot_http::Request { .. }; var tp_rs = kboot_http::Response { .. };
+    var tp_raw: u8[>..] = []; var tp_wire: u8[>..] = []; var tp_rq = kboot_http::RequestSync { .. }; var tp_rs = kboot_http::ResponseSync { .. };
     assert(kboot_http::serve_step_fast(fp_tp, tp_cfg, tp_raw, tp_wire, tp_rq, tp_rs) { rq, rs => let _ = rq; let _ = rs; } == 1);
     assert(tp_rq.remote_ip[..] == "2.2.2.2");
     net::close(fp_tp); net::close(fc_tp);
@@ -543,19 +641,19 @@ fn main() {
     net::close(fp_bc2); net::close(fc_bc2);
 
     // {rest...} catch-all wildcard route syntax (lines 2085-2097) + :param empty segment rejection
-    var wc_req = kboot_http::Request { method: "GET", path: "/files/ws1/a/b/c.txt", .. };
+    var wc_req = kboot_http::RequestSync { method: "GET", path: "/files/ws1/a/b/c.txt", .. };
     assert(kboot_http::match_route("GET", "/files/{ws}/{rest...}", wc_req));
     assert(kboot_http::req_param(wc_req, "ws") == "ws1" && kboot_http::req_param(wc_req, "rest") == "a/b/c.txt");
-    var emp_req = kboot_http::Request { method: "GET", path: "/u//profile", .. };
+    var emp_req = kboot_http::RequestSync { method: "GET", path: "/u//profile", .. };
     assert(!kboot_http::match_route("GET", "/u/:id/profile", emp_req));
 
     // Pass-5 regressions: req_cookie scans 2nd+ Cookie header on raw_hdrs fast path, sse_begin does not set
     // resp.streamed on write failure, and serve_step_pipe_ex emits 100 Continue at most once across EAGAIN wakeups
-    var ck_req = kboot_http::Request { .. };
+    var ck_req = kboot_http::RequestSync { .. };
     ck_req.raw_hdrs.append("Host: x\r\nCookie: a=1\r\nCookie: b=2; sid=xyz99\r\n");
     assert(kboot_http::req_cookie(ck_req, "a") == "1" && kboot_http::req_cookie(ck_req, "sid") == "xyz99");
 
-    var sse_fail_resp = kboot_http::Response { .. };
+    var sse_fail_resp = kboot_http::ResponseSync { .. };
     assert(!kboot_http::sse_begin(-1, "", "*", sse_fail_resp));
     assert(!sse_fail_resp.streamed && !sse_fail_resp.handled);
 
@@ -587,7 +685,7 @@ fn main() {
     assert(find(out100, "helloworld") >= 0);
 
     // Fluent UFCS Response chaining E2E verification
-    var fl_resp = kboot_http::Response { .. };
+    var fl_resp = kboot_http::ResponseSync { .. };
     fl_resp.reset()
         .header("X-Req", "r1")
         .vary("Accept-Encoding")
@@ -605,7 +703,7 @@ fn main() {
     let fl_dto = kboot_ddd::SpecResult { satisfied: true, reason: "ok" };
     assert(fl_resp.json_struct(200, fl_dto).status == 200 && find(fl_resp.body, "\"satisfied\":true") >= 0);
 
-    var fl_req = kboot_http::Request { .. };
+    var fl_req = kboot_http::RequestSync { .. };
     fl_req.reset();
     fl_req.query = "page=3&bad=xyz";
     fl_req.params.push(kboot_http::ParamKV { name: "id", value: "ord_7" });
@@ -621,7 +719,7 @@ fn main() {
     assert(ok_fl && rem_fl == 1);
 
     // Kense OS ProjectScope headers + W3C traceparent extraction & response echoing
-    var treq = kboot_http::Request { .. };
+    var treq = kboot_http::RequestSync { .. };
     treq.raw_hdrs.append("X-Kense-Org: orgA\r\nX-Kense-Project: hub\r\nX-Kense-Actor: alice\r\nX-Kense-Policy-Epoch: 5\r\nIdempotency-Key: ik_1\r\ntraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n");
     var tscope = kboot_ddd::ProjectScope { .. };
     assert(kboot_http::req_extract_project_scope(treq, tscope).is_ok());
@@ -630,12 +728,12 @@ fn main() {
     assert(kboot_http::req_extract_traceparent(treq, tctx));
     assert(tctx.trace_id[..] == "4bf92f3577b34da6a3ce929d0e0e4736" && tctx.parent_span_id[..] == "00f067aa0ba902b7" && tctx.span_id.len == 16 && tctx.sampled);
 
-    var tresp = kboot_http::Response { .. };
+    var tresp = kboot_http::ResponseSync { .. };
     kboot_http::resp_set_project_headers(tresp, tscope);
     kboot_http::resp_set_traceparent(tresp, tctx);
     assert(tresp.headers.len >= 5);
 
-    var bad_treq = kboot_http::Request { .. };
+    var bad_treq = kboot_http::RequestSync { .. };
     bad_treq.raw_hdrs.append("X-Kense-Org: ../bad\r\nX-Kense-Project: hub\r\n");
     assert(kboot_http::req_extract_project_scope(bad_treq, tscope).is_err());
     assert(!kboot_http::req_extract_traceparent(bad_treq, tctx) && tctx.trace_id.len == 32);
@@ -670,8 +768,8 @@ fn main() {
     kboot_config::config_set(ocfg, "db.password", "super-secret-42");
     var omet = kboot_config::Metrics { .. };
     kboot_config::metric_inc(omet, "http_requests_total", 7);
-    var oreq = kboot_http::Request { path: "/healthz", .. };
-    var oresp = kboot_http::Response { .. };
+    var oreq = kboot_http::RequestSync { path: "/healthz", .. };
+    var oresp = kboot_http::ResponseSync { .. };
     assert(kboot_http::handle_ops_endpoint(oreq, oresp, "khub", "1.0.0", true, "ops-tok", ocfg, omet));
     assert(oresp.status == 200 && find(oresp.body[..], "\"status\":\"ok\"") >= 0);
     oreq.path = "/readyz";
@@ -691,16 +789,16 @@ fn main() {
     var ts_out: u8[>..] = [];
     kboot_http::openapi_ts_sdk("OrdersSdk", ts_out);
     assert(find(ts_out[..], "export class OrdersSdk") >= 0);
-    var dreq = kboot_http::Request { .. };
-    var dresp = kboot_http::Response { .. };
+    var dreq = kboot_http::RequestSync { .. };
+    var dresp = kboot_http::ResponseSync { .. };
     kboot_http::test_req_init(dreq, "GET", "/docs", "");
     assert(kboot_http::handle_openapi_endpoints(dreq, dresp, "KBoot API", "1.0", "OrdersSdk") && dresp.status == 200);
     kboot_http::test_req_init(dreq, "GET", "/sdk.ts", "");
     assert(kboot_http::handle_openapi_endpoints(dreq, dresp, "KBoot API", "1.0", "OrdersSdk") && find(dresp.body[..], "OrdersSdk") >= 0);
 
     let payload10 = "0123456789";
-    var rreq = kboot_http::Request { .. };
-    var rresp = kboot_http::Response { .. };
+    var rreq = kboot_http::RequestSync { .. };
+    var rresp = kboot_http::ResponseSync { .. };
     kboot_http::test_req_init(rreq, "GET", "/blob", "");
     kboot_http::resp_serve_bytes_range(rreq, rresp, "text/plain", payload10, "\"v1\"");
     assert(rresp.status == 200 && rresp.body[..] == "0123456789");
@@ -731,10 +829,10 @@ fn main() {
     var om = kboot_config::Metrics { .. };
     var ob = kboot_config::OtlpBatcher { service: "orders", .. };
     var olog: u8[>..] = [];
-    var mreq = kboot_http::Request { .. };
+    var mreq = kboot_http::RequestSync { .. };
     kboot_http::test_req_init(mreq, "GET", "/v1/orders", "");
     mreq.headers.push(kboot_http::HeaderKV { name: "X-Kense-Org", value: "orgA" });
-    var mresp = kboot_http::Response { .. };
+    var mresp = kboot_http::ResponseSync { .. };
     kboot_http::obs_wrap_handler(mreq, mresp, "orders", ol, oh, om, ob, olog) { q, s =>
         let _ = q;
         kboot_http::resp_json(s, 200, "{\"orders\":[]}");
@@ -781,5 +879,6 @@ fn main() {
         assert(find(wire[..], "HTTP/1.1 201 Created") >= 0 && find(wire[..], "{\"ok\":true}") >= 0);
     }
 
+    assert(run_async_first_http_tests().join());
     print("kboot_http tests passed");
 }

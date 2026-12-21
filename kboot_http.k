@@ -18,20 +18,38 @@ import kboot_validation;
 // Compile-Time Route, Policy, Throttle, Caching & OpenAPI Decorators (v0.4.0)
 // ---------------------------------------------------------------------------
 
-decorator Get(path: const u8[:]) on fn;
-decorator Post(path: const u8[:]) on fn;
-decorator Put(path: const u8[:]) on fn;
-decorator Patch(path: const u8[:]) on fn;
-decorator Delete(path: const u8[:]) on fn;
-decorator Route(method: const u8[:], path: const u8[:]) on fn;
-decorator Middleware(name: const u8[:]) on fn;
-decorator UseMiddleware(name: const u8[:]) on fn;
-decorator RequireAuth() on fn;
-decorator RequireRole(role: const u8[:]) on fn;
-decorator Throttle(max_requests: i64, window_ms: i64) on fn;
-decorator CacheControl(value: const u8[:]) on fn;
-decorator Deprecated(reason: const u8[:]) on fn;
-decorator OpenApi(summary: const u8[:], tag: const u8[:]) on fn;
+// Async-First default HTTP decorators (`on async fn`)
+decorator Get(path: const u8[:]) on async fn;
+decorator Post(path: const u8[:]) on async fn;
+decorator Put(path: const u8[:]) on async fn;
+decorator Patch(path: const u8[:]) on async fn;
+decorator Delete(path: const u8[:]) on async fn;
+decorator Route(method: const u8[:], path: const u8[:]) on async fn;
+decorator Middleware(name: const u8[:]) on async fn;
+decorator UseMiddleware(name: const u8[:]) on async fn;
+decorator AuthGuard() on async fn;
+decorator RequireAuth() on async fn;
+decorator RequireRole(role: const u8[:]) on async fn;
+decorator Throttle(max_requests: i64, window_ms: i64) on async fn;
+decorator CacheControl(value: const u8[:]) on async fn;
+decorator Deprecated(reason: const u8[:]) on async fn;
+decorator OpenApi(summary: const u8[:], tag: const u8[:]) on async fn;
+
+// Explicit synchronous escape-hatch decorators (`*Sync`, `on fn`)
+decorator GetSync(path: const u8[:]) on fn;
+decorator PostSync(path: const u8[:]) on fn;
+decorator PutSync(path: const u8[:]) on fn;
+decorator PatchSync(path: const u8[:]) on fn;
+decorator DeleteSync(path: const u8[:]) on fn;
+decorator RouteSync(method: const u8[:], path: const u8[:]) on fn;
+decorator MiddlewareSync(name: const u8[:]) on fn;
+decorator UseMiddlewareSync(name: const u8[:]) on fn;
+decorator RequireAuthSync() on fn;
+decorator RequireRoleSync(role: const u8[:]) on fn;
+decorator ThrottleSync(max_requests: i64, window_ms: i64) on fn;
+decorator CacheControlSync(value: const u8[:]) on fn;
+decorator DeprecatedSync(reason: const u8[:]) on fn;
+decorator OpenApiSync(summary: const u8[:], tag: const u8[:]) on fn;
 
 // ---------------------------------------------------------------------------
 // ASCII / URL Encoding Helpers
@@ -103,7 +121,7 @@ fn url_decode(s: const u8[:], out: u8[>..]&, plus_as_space: bool) {
 }
 
 // ---------------------------------------------------------------------------
-// Request & Response Types
+// RequestSync & ResponseSync Types
 // ---------------------------------------------------------------------------
 
 struct HeaderKV {
@@ -921,7 +939,7 @@ fn http_parse_head_fast_raw(raw: const u8[:], out: i64[16]&) -> i32 {
     if hdr_end < 0 { return 0; }
     // RFC 9112 §3.2: HTTP/1.1 requests MUST contain exactly one Host header
     if (flags & 32) != 0 && host_count != 1 { return -1; }
-    // RFC 9112 §6.3: reject conflicting Content-Length + ANY Transfer-Encoding (HTTP Request Smuggling)
+    // RFC 9112 §6.3: reject conflicting Content-Length + ANY Transfer-Encoding (HTTP RequestSync Smuggling)
     if (flags & 1) != 0 && ((flags & 2) != 0 || (flags & 128) != 0) { return -1; }
 
     out[0]  = hdr_end;
@@ -1175,7 +1193,7 @@ fn rt_param_idx_raw(rt: u64, meta_idx: i32, name: const u8[:]) -> i32 {
     return -1;
 }
 
-root struct Request {
+root struct RequestSync {
     method: u8[..15] = "GET",
     raw_target: u8[..1023] = "/",
     path: u8[..511] = "/",
@@ -1203,7 +1221,7 @@ root struct Request {
     body: u8[>..] = [],
 }
 
-root struct Response {
+root struct ResponseSync {
     status: i32 = 200,
     content_type: u8[..127] = "application/json; charset=utf-8",
     streamed: bool = false,
@@ -1212,7 +1230,7 @@ root struct Response {
     body: u8[>..] = [],
 }
 
-fn req_reset(req: Request&) {
+fn req_reset(req: RequestSync&) {
     req.method = "GET";
     req.raw_target = "/";
     req.path = "/";
@@ -1233,7 +1251,7 @@ fn req_reset(req: Request&) {
     if req.body.len > 0 { req.body.clear(); }
 }
 
-fn resp_reset(resp: Response&) {
+fn resp_reset(resp: ResponseSync&) {
     resp.status = 200;
     if resp.content_type.len != 31 || resp.content_type[0] != 'a' || resp.content_type[..] != "application/json; charset=utf-8" {
         resp.content_type = "application/json; charset=utf-8";
@@ -1244,7 +1262,7 @@ fn resp_reset(resp: Response&) {
     if resp.body.len > 0 { resp.body.clear(); }
 }
 
-fn req_header(req: const Request&, name: const u8[:]) -> const u8[:] {
+fn req_header(req: const RequestSync&, name: const u8[:]) -> const u8[:] {
     for i in req.headers.len {
         if eq_fold(req.headers[i].name[..], name) {
             return req.headers[i].value[..];
@@ -1267,7 +1285,7 @@ fn req_header(req: const Request&, name: const u8[:]) -> const u8[:] {
     return "";
 }
 
-fn req_header_last(req: const Request&, name: const u8[:]) -> const u8[:] {
+fn req_header_last(req: const RequestSync&, name: const u8[:]) -> const u8[:] {
     var ri = req.headers.len;
     while ri > 0 {
         ri -= 1;
@@ -1296,7 +1314,7 @@ fn req_header_last(req: const Request&, name: const u8[:]) -> const u8[:] {
     return "";
 }
 
-fn req_bearer(req: const Request&) -> const u8[:] {
+fn req_bearer(req: const RequestSync&) -> const u8[:] {
     // O(1) fast path when Authorization offsets were captured during SIMD HTTP head parse
     let auth = if req.fast_auth_v0 >= 0 && req.fast_auth_v1 <= req.raw_hdrs.len {
         req.raw_hdrs[req.fast_auth_v0..req.fast_auth_v1]
@@ -1309,7 +1327,7 @@ fn req_bearer(req: const Request&) -> const u8[:] {
     return "";
 }
 
-fn req_cookie(req: const Request&, name: const u8[:]) -> const u8[:] {
+fn req_cookie(req: const RequestSync&, name: const u8[:]) -> const u8[:] {
     // Scan ALL Cookie headers (RFC 9113 §8.2.3 allows multiple Cookie header lines)
     for hi in req.headers.len {
         if !eq_fold(req.headers[hi].name[..], "Cookie") { continue; }
@@ -1357,7 +1375,7 @@ fn req_cookie(req: const Request&, name: const u8[:]) -> const u8[:] {
     return "";
 }
 
-fn req_query(req: const Request&, name: const u8[:], out: u8[>..]&) -> bool {
+fn req_query(req: const RequestSync&, name: const u8[:], out: u8[>..]&) -> bool {
     let q = if req.long_query.len > 0 { req.long_query[..] } else { req.query[..] };
     var pos: i64 = 0;
     while pos < q.len {
@@ -1381,7 +1399,7 @@ fn req_query(req: const Request&, name: const u8[:], out: u8[>..]&) -> bool {
     return false;
 }
 
-fn req_param(req: const Request&, name: const u8[:]) -> const u8[:] {
+fn req_param(req: const RequestSync&, name: const u8[:]) -> const u8[:] {
     if req.fast_rt != 0 && req.fast_rt_meta >= 0 {
         let idx = rt_param_idx_raw(req.fast_rt, req.fast_rt_meta, name);
         if idx >= 0 && idx < req.fast_p_count {
@@ -1478,7 +1496,7 @@ fn normalize_request_path(raw_path: const u8[:], out: u8[>..]&) -> bool {
 
 // Match `req` against a compiled RouteTable (O(1) static hash + O(depth) flat segment trie).
 // Note: `rt` must outlive `req` while `req_param` is queried on the matched request.
-fn rt_match(rt: u64, req: Request&) -> i32 {
+fn rt_match(rt: u64, req: RequestSync&) -> i32 {
     var meta: i32[2] = [0, -1];
     let rid = rt_match_raw(rt, req.method[..], req.path[..], req.fast_p_v0, req.fast_p_v1, meta);
     if rid < 0 { return -1; }
@@ -1535,7 +1553,7 @@ fn strip_ctl_header_val_chars(s: const u8[:], out: u8[>..]&) {
     }
 }
 
-fn resp_set_header(resp: Response&, name: const u8[:], value: const u8[:]) {
+fn resp_set_header(resp: ResponseSync&, name: const u8[:], value: const u8[:]) {
     if name.len == 0 || name.len > 63 { return; }
     for nc in name { if !is_http_tchar(nc) { return; } }
     // Prevent duplicate framing headers on wire (RFC 9112 response smuggling defense)
@@ -1564,7 +1582,7 @@ fn resp_set_header(resp: Response&, name: const u8[:], value: const u8[:]) {
     resp.headers.push(HeaderKV { name: k, value: v });
 }
 
-fn resp_append_vary(resp: Response&, token: const u8[:]) {
+fn resp_append_vary(resp: ResponseSync&, token: const u8[:]) {
     let tok = trim(token);
     if tok.len == 0 || has_ctl_header_char(tok) { return; }
     for i in resp.headers.len {
@@ -1588,7 +1606,7 @@ fn resp_append_vary(resp: Response&, token: const u8[:]) {
 }
 
 // OWASP enterprise security response headers helper
-fn resp_security_headers(resp: Response&) {
+fn resp_security_headers(resp: ResponseSync&) {
     resp_set_header(resp, "X-Content-Type-Options", "nosniff");
     resp_set_header(resp, "X-Frame-Options", "DENY");
     resp_set_header(resp, "Referrer-Policy", "strict-origin-when-cross-origin");
@@ -1596,7 +1614,7 @@ fn resp_security_headers(resp: Response&) {
 }
 
 // RFC 9110 Conditional GET ETag check: returns true and writes 304 Not Modified if If-None-Match matches.
-fn resp_etag_check(req: const Request&, resp: Response&, etag: const u8[:]) -> bool {
+fn resp_etag_check(req: const RequestSync&, resp: ResponseSync&, etag: const u8[:]) -> bool {
     resp_set_header(resp, "ETag", etag);
     let inm = req_header(req, "If-None-Match");
     if inm.len > 0 && (inm == etag || inm == "*") {
@@ -1609,13 +1627,13 @@ fn resp_etag_check(req: const Request&, resp: Response&, etag: const u8[:]) -> b
 }
 
 // RFC 9110 405 Method Not Allowed with mandatory Allow header.
-fn resp_method_not_allowed(resp: Response&, allow_csv: const u8[:]) {
+fn resp_method_not_allowed(resp: ResponseSync&, allow_csv: const u8[:]) {
     resp_set_header(resp, "Allow", allow_csv);
     resp_json(resp, 405, "{\"error\":\"method_not_allowed\"}");
 }
 
 // Enterprise structured JSON HTTP access log formatter.
-fn format_access_log_json(req: const Request&, resp: const Response&, latency_us: i64, out: u8[>..]&) {
+fn format_access_log_json(req: const RequestSync&, resp: const ResponseSync&, latency_us: i64, out: u8[>..]&) {
     out.append("{\"method\":");
     json::format_string(out, req.method[..]);
     out.append(",\"path\":");
@@ -1630,7 +1648,7 @@ fn format_access_log_json(req: const Request&, resp: const Response&, latency_us
     out.push('}');
 }
 
-fn resp_json(resp: Response&, status: i32, body: const u8[:]) {
+fn resp_json(resp: ResponseSync&, status: i32, body: const u8[:]) {
     resp.status = status;
     resp.content_type = "application/json; charset=utf-8";
     resp.body.clear();
@@ -1638,7 +1656,7 @@ fn resp_json(resp: Response&, status: i32, body: const u8[:]) {
     resp.handled = true;
 }
 
-fn resp_text(resp: Response&, status: i32, body: const u8[:]) {
+fn resp_text(resp: ResponseSync&, status: i32, body: const u8[:]) {
     resp.status = status;
     resp.content_type = "text/plain; charset=utf-8";
     resp.body.clear();
@@ -1646,7 +1664,7 @@ fn resp_text(resp: Response&, status: i32, body: const u8[:]) {
     resp.handled = true;
 }
 
-fn resp_html(resp: Response&, status: i32, body: const u8[:]) {
+fn resp_html(resp: ResponseSync&, status: i32, body: const u8[:]) {
     resp.status = status;
     resp.content_type = "text/html; charset=utf-8";
     resp.body.clear();
@@ -1654,7 +1672,7 @@ fn resp_html(resp: Response&, status: i32, body: const u8[:]) {
     resp.handled = true;
 }
 
-fn resp_bytes(resp: Response&, status: i32, content_type: const u8[:], data: const u8[:]) {
+fn resp_bytes(resp: ResponseSync&, status: i32, content_type: const u8[:], data: const u8[:]) {
     resp.status = status;
     var clean_ct: u8[>..] = [];
     if has_ctl_header_char(content_type) {
@@ -1668,20 +1686,20 @@ fn resp_bytes(resp: Response&, status: i32, content_type: const u8[:], data: con
     resp.handled = true;
 }
 
-fn resp_empty(resp: Response&, status: i32) {
+fn resp_empty(resp: ResponseSync&, status: i32) {
     resp.status = status;
     resp.body.clear();
     resp.handled = true;
 }
 
-fn resp_redirect(resp: Response&, status: i32, location: const u8[:]) {
+fn resp_redirect(resp: ResponseSync&, status: i32, location: const u8[:]) {
     resp.status = status;
     resp_set_header(resp, "Location", location);
     resp.body.clear();
     resp.handled = true;
 }
 
-fn resp_error(resp: Response&, err: kboot_ddd::DomainError) {
+fn resp_error(resp: ResponseSync&, err: kboot_ddd::DomainError) {
     var out: u8[>..] = [];
     kboot_ddd::format_error_json(err, out);
     resp_json(resp, kboot_ddd::error_http_status(err), out[..]);
@@ -1695,7 +1713,7 @@ fn append_cookie_safe(s: const u8[:], out: u8[>..]&) {
 
 // Append a Set-Cookie header (supports multiple cookies via separate headers; enforces RFC 6265 token name & strips CTL/';').
 // Refuses to emit a cookie whose serialized attributes exceed 511B so HttpOnly/Secure/SameSite are never silently truncated.
-fn resp_set_cookie(resp: Response&, name: const u8[:], value: const u8[:],
+fn resp_set_cookie(resp: ResponseSync&, name: const u8[:], value: const u8[:],
                    path: const u8[:], max_age_sec: i64, http_only: bool,
                    secure: bool, same_site: const u8[:]) {
     if name.len == 0 { return; }
@@ -1714,101 +1732,101 @@ fn resp_set_cookie(resp: Response&, name: const u8[:], value: const u8[:],
 }
 
 // Apply hardened OWASP security response headers.
-fn resp_apply_security_headers(resp: Response&) {
+fn resp_apply_security_headers(resp: ResponseSync&) {
     resp_set_header(resp, "X-Content-Type-Options", "nosniff");
     resp_set_header(resp, "X-Frame-Options", "DENY");
     resp_set_header(resp, "Referrer-Policy", "strict-origin-when-cross-origin");
     resp_set_header(resp, "Permissions-Policy", "camera=(), microphone=(), geolocation=()");
 }
 
-// Fluent UFCS Chaining API on `Response&` (zero-copy `-> Response&`)
-fn reset(resp: Response&) -> Response& {
+// Fluent UFCS Chaining API on `ResponseSync&` (zero-copy `-> ResponseSync&`)
+fn reset(resp: ResponseSync&) -> ResponseSync& {
     resp_reset(resp);
     return resp;
 }
 
-fn header(resp: Response&, name: const u8[:], value: const u8[:]) -> Response& {
+fn header(resp: ResponseSync&, name: const u8[:], value: const u8[:]) -> ResponseSync& {
     resp_set_header(resp, name, value);
     return resp;
 }
 
-fn vary(resp: Response&, token: const u8[:]) -> Response& {
+fn vary(resp: ResponseSync&, token: const u8[:]) -> ResponseSync& {
     resp_append_vary(resp, token);
     return resp;
 }
 
-fn security_headers(resp: Response&) -> Response& {
+fn security_headers(resp: ResponseSync&) -> ResponseSync& {
     resp_apply_security_headers(resp);
     return resp;
 }
 
-fn cookie(resp: Response&, name: const u8[:], value: const u8[:],
+fn cookie(resp: ResponseSync&, name: const u8[:], value: const u8[:],
           path: const u8[:], max_age_sec: i64, http_only: bool,
-          secure: bool, same_site: const u8[:]) -> Response& {
+          secure: bool, same_site: const u8[:]) -> ResponseSync& {
     resp_set_cookie(resp, name, value, path, max_age_sec, http_only, secure, same_site);
     return resp;
 }
 
-fn json(resp: Response&, status: i32, body: const u8[:]) -> Response& {
+fn json(resp: ResponseSync&, status: i32, body: const u8[:]) -> ResponseSync& {
     resp_json(resp, status, body);
     return resp;
 }
 
-fn text(resp: Response&, status: i32, body: const u8[:]) -> Response& {
+fn text(resp: ResponseSync&, status: i32, body: const u8[:]) -> ResponseSync& {
     resp_text(resp, status, body);
     return resp;
 }
 
-fn html(resp: Response&, status: i32, body: const u8[:]) -> Response& {
+fn html(resp: ResponseSync&, status: i32, body: const u8[:]) -> ResponseSync& {
     resp_html(resp, status, body);
     return resp;
 }
 
-fn bytes(resp: Response&, status: i32, content_type: const u8[:], data: const u8[:]) -> Response& {
+fn bytes(resp: ResponseSync&, status: i32, content_type: const u8[:], data: const u8[:]) -> ResponseSync& {
     resp_bytes(resp, status, content_type, data);
     return resp;
 }
 
-fn empty(resp: Response&, status: i32) -> Response& {
+fn empty(resp: ResponseSync&, status: i32) -> ResponseSync& {
     resp_empty(resp, status);
     return resp;
 }
 
-fn redirect(resp: Response&, status: i32, location: const u8[:]) -> Response& {
+fn redirect(resp: ResponseSync&, status: i32, location: const u8[:]) -> ResponseSync& {
     resp_redirect(resp, status, location);
     return resp;
 }
 
-fn error(resp: Response&, err: kboot_ddd::DomainError) -> Response& {
+fn error(resp: ResponseSync&, err: kboot_ddd::DomainError) -> ResponseSync& {
     resp_error(resp, err);
     return resp;
 }
 
-fn cors(resp: Response&, origin: const u8[:], allow_origins: const u8[:]) -> Response& {
+fn cors(resp: ResponseSync&, origin: const u8[:], allow_origins: const u8[:]) -> ResponseSync& {
     resp_apply_cors(resp, origin, allow_origins);
     return resp;
 }
 
-fn method_not_allowed(resp: Response&, allow_csv: const u8[:]) -> Response& {
+fn method_not_allowed(resp: ResponseSync&, allow_csv: const u8[:]) -> ResponseSync& {
     resp_method_not_allowed(resp, allow_csv);
     return resp;
 }
 
-fn json_struct<T>(resp: Response&, status: i32, payload: T) -> Response& {
+fn json_struct<T>(resp: ResponseSync&, status: i32, payload: T) -> ResponseSync& {
     resp_json_struct(resp, status, payload);
     return resp;
 }
 
-// Fluent UFCS Readers on `Request` & `RateLimiter`
-fn reset(req: Request&) -> Request& { req_reset(req); return req; }
-fn header(req: const Request&, name: const u8[:]) -> const u8[:] { return req_header(req, name); }
-fn header_last(req: const Request&, name: const u8[:]) -> const u8[:] { return req_header_last(req, name); }
-fn bearer(req: const Request&) -> const u8[:] { return req_bearer(req); }
-fn cookie(req: const Request&, name: const u8[:]) -> const u8[:] { return req_cookie(req, name); }
-fn param(req: const Request&, name: const u8[:]) -> const u8[:] { return req_param(req, name); }
-fn query_param(req: const Request&, name: const u8[:], out: u8[>..]&) -> bool { return req_query(req, name, out); }
+// Fluent UFCS Readers on `RequestSync` & `RateLimiter`
+fn reset(req: RequestSync&) -> RequestSync& { req_reset(req); return req; }
+fn header(req: const RequestSync&, name: const u8[:]) -> const u8[:] { return req_header(req, name); }
+fn header_last(req: const RequestSync&, name: const u8[:]) -> const u8[:] { return req_header_last(req, name); }
+fn bearer(req: const RequestSync&) -> const u8[:] { return req_bearer(req); }
+fn cookie(req: const RequestSync&, name: const u8[:]) -> const u8[:] { return req_cookie(req, name); }
+fn param(req: const RequestSync&, name: const u8[:]) -> const u8[:] { return req_param(req, name); }
+fn query_param(req: const RequestSync&, name: const u8[:], out: u8[>..]&) -> bool { return req_query(req, name, out); }
 
-fn query_int(req: const Request&, name: const u8[:], default_val: i64) -> i64 {
+fn query_int(req: const RequestSync&, name: const u8[:], default_val: i64) -> i64 {
     var qv: u8[>..] = [];
     if !req_query(req, name, qv) { return default_val; }
     let v, ok = parse_int(trim(qv[..]), 10);
@@ -2032,7 +2050,7 @@ fn is_safe_rel_path(rel: const u8[:]) -> bool {
     return true;
 }
 
-fn serve_static_file(req: const Request&, resp: Response&, root_dir: const u8[:],
+fn serve_static_file(req: const RequestSync&, resp: ResponseSync&, root_dir: const u8[:],
                      rel_path: const u8[:], cache_control: const u8[:]) -> bool {
     if !is_safe_rel_path(rel_path) {
         resp_error(resp, kboot_ddd::err_forbidden("invalid static path"));
@@ -2108,7 +2126,7 @@ fn cors_allow_has_wildcard(allow_origins: const u8[:]) -> bool {
     return false;
 }
 
-fn resp_apply_cors(resp: Response&, origin: const u8[:], allow_origins: const u8[:]) {
+fn resp_apply_cors(resp: ResponseSync&, origin: const u8[:], allow_origins: const u8[:]) {
     if allow_origins.len == 0 { return; }
     let has_wild = cors_allow_has_wildcard(allow_origins);
     if !has_wild {
@@ -2144,7 +2162,7 @@ fn clip_maybe_decode(seg: const u8[:]) -> u8[..255] {
     return kboot_ddd::clip(decoded[..], 255);
 }
 
-fn match_route(method: const u8[:], pattern: const u8[:], req: Request&) -> bool {
+fn match_route(method: const u8[:], pattern: const u8[:], req: RequestSync&) -> bool {
     if req.method[..] != method && method != "*" && !eq_fold(method, req.method[..]) { return false; }
     let actual = req.path[..];
     let plen = pattern.len;
@@ -2175,7 +2193,7 @@ fn match_route(method: const u8[:], pattern: const u8[:], req: Request&) -> bool
 
 // Out-of-line fallback for wildcards (`*name` / `{name...}`), percent-encoded params, or patterns >255 bytes.
 // Kept separate so `match_route` has a zero-array stack frame on the hot path.
-fn match_route_slow(pattern: const u8[:], actual: const u8[:], req: Request&) -> bool {
+fn match_route_slow(pattern: const u8[:], actual: const u8[:], req: RequestSync&) -> bool {
     let plen = pattern.len;
     let alen = actual.len;
     if plen == 0 || alen == 0 || pattern[0] != '/' || actual[0] != '/' { return false; }
@@ -2275,7 +2293,7 @@ fn status_reason(status: i32) -> const u8[:] {
     if status == 301 { return "Moved Permanently"; }
     if status == 302 { return "Found"; }
     if status == 304 { return "Not Modified"; }
-    if status == 400 { return "Bad Request"; }
+    if status == 400 { return "Bad RequestSync"; }
     if status == 401 { return "Unauthorized"; }
     if status == 403 { return "Forbidden"; }
     if status == 404 { return "Not Found"; }
@@ -2408,7 +2426,7 @@ fn buf_consume_prefix(buf: u8[>..]&, n: i64) {
 
 // Parse an HTTP/1.1 request using a persistent connection buffer `raw` (O(N) header scan,
 // zero-alloc unescaped path fast path, fast trace ID). Returns 1=ok, 0=EOF/empty, -1=bad, -2=too large.
-fn read_request_buffered(sock: i64, max_body: i64, raw: u8[>..]&, req: Request&) -> i32 {
+fn read_request_buffered(sock: i64, max_body: i64, raw: u8[>..]&, req: RequestSync&) -> i32 {
     req_reset(req);
     req.sock = sock;
     var hdr_end: i64 = -1;
@@ -2429,7 +2447,7 @@ fn read_request_buffered(sock: i64, max_body: i64, raw: u8[>..]&, req: Request&)
         if n < 0 { return if raw.len == 0 && n == -2 { 0 } else { -1 }; }
     }
 
-    // Request line: METHOD TARGET HTTP/1.1
+    // RequestSync line: METHOD TARGET HTTP/1.1
     let first_crlf = find(raw[..hdr_end], "\r\n");
     let req_line = if first_crlf < 0 { raw[..hdr_end] } else { raw[..first_crlf] };
     for rc in req_line {
@@ -2568,13 +2586,13 @@ fn read_request_buffered(sock: i64, max_body: i64, raw: u8[>..]&, req: Request&)
     return 1;
 }
 
-fn read_request(sock: i64, max_body: i64, req: Request&) -> i32 {
+fn read_request(sock: i64, max_body: i64, req: RequestSync&) -> i32 {
     var raw: u8[>..] = [];
     return read_request_buffered(sock, max_body, raw, req);
 }
 
 // Single-syscall coalesced response serializer supporting HTTP/1.1 Keep-Alive, HEAD suppression, and 204/304 rules.
-fn write_response_opts(sock: i64, resp: const Response&, keep_alive: bool, suppress_body: bool, wire: u8[>..]&) -> bool {
+fn write_response_opts(sock: i64, resp: const ResponseSync&, keep_alive: bool, suppress_body: bool, wire: u8[>..]&) -> bool {
     if resp.streamed { return true; }
     let no_body_status = (resp.status >= 100 && resp.status < 200) || resp.status == 204 || resp.status == 304;
     wire.clear();
@@ -2612,11 +2630,11 @@ fn write_response_opts(sock: i64, resp: const Response&, keep_alive: bool, suppr
     return net::write_all(sock, resp.body[..]);
 }
 
-fn write_response_ex(sock: i64, resp: const Response&, keep_alive: bool, wire: u8[>..]&) -> bool {
+fn write_response_ex(sock: i64, resp: const ResponseSync&, keep_alive: bool, wire: u8[>..]&) -> bool {
     return write_response_opts(sock, resp, keep_alive, false, wire);
 }
 
-fn write_response(sock: i64, resp: const Response&) -> bool {
+fn write_response(sock: i64, resp: const ResponseSync&) -> bool {
     var wire: u8[>..] = [];
     return write_response_ex(sock, resp, false, wire);
 }
@@ -2625,7 +2643,7 @@ fn write_response(sock: i64, resp: const Response&) -> bool {
 // SSE (Server-Sent Events) Live Stream Writer
 // ---------------------------------------------------------------------------
 
-fn sse_begin(sock: i64, origin: const u8[:], allow_origins: const u8[:], resp: Response&) -> bool {
+fn sse_begin(sock: i64, origin: const u8[:], allow_origins: const u8[:], resp: ResponseSync&) -> bool {
     var head: u8[>..] = [];
     head.append("HTTP/1.1 200 OK\r\n");
     head.append("Content-Type: text/event-stream; charset=utf-8\r\n");
@@ -3007,7 +3025,7 @@ fn rate_limit_allow(rl: RateLimiter&, key: const u8[:], max_requests: i64,
 }
 
 // ---------------------------------------------------------------------------
-// Server Configuration & Generic Serving Loops (Keep-Alive + Single-Request)
+// Server Configuration & Generic Serving Loops (Keep-Alive + Single-RequestSync)
 // ---------------------------------------------------------------------------
 
 struct ServerConfig {
@@ -3023,7 +3041,7 @@ struct ServerConfig {
     keepalive_timeout_ms: i32 = 5000,
 }
 
-fn should_keep_alive(req: const Request&, cfg: const ServerConfig&, served: i32) -> bool {
+fn should_keep_alive(req: const RequestSync&, cfg: const ServerConfig&, served: i32) -> bool {
     if !cfg.keepalive_enabled || (cfg.keepalive_max_requests > 0 && served >= cfg.keepalive_max_requests) { return false; }
     let conn = req_header(req, "Connection");
     if find_fold(conn, "close") >= 0 { return false; }
@@ -3052,7 +3070,7 @@ fn append_dec_i64(out: u8[>..]&, v: i64) {
 // Ultra-fast SIMD C-parsed HTTP/1.1 Keep-Alive & Pipelined request reader over non-blocking fd.
 // Uses O(1) cursor `raw_pos` (zero memmove across pipelined requests in the same recv buffer!).
 // Returns: 1 = complete request parsed, 2 = need more bytes (EAGAIN), 0 = clean EOF, -1 = bad, -2 = too large.
-fn read_request_fast_cursor_ex(fd: i64, max_body: i64, raw: u8[>..]&, raw_pos: i64&, req: Request&,
+fn read_request_fast_cursor_ex(fd: i64, max_body: i64, raw: u8[>..]&, raw_pos: i64&, req: RequestSync&,
                                keep_alive_out: bool&, origin_v0: i64&, origin_v1: i64&,
                                wire_buf: u8[>..]&, sent_100: bool&) -> i32 {
     let max_hdr: i64 = 32768;
@@ -3228,14 +3246,14 @@ fn read_request_fast_cursor_ex(fd: i64, max_body: i64, raw: u8[>..]&, raw_pos: i
     return 1;
 }
 
-fn read_request_fast_cursor(fd: i64, max_body: i64, raw: u8[>..]&, raw_pos: i64&, req: Request&,
+fn read_request_fast_cursor(fd: i64, max_body: i64, raw: u8[>..]&, raw_pos: i64&, req: RequestSync&,
                             keep_alive_out: bool&, origin_v0: i64&, origin_v1: i64&) -> i32 {
     var empty_wire: u8[>..] = [];
     var s100 = false;
     return read_request_fast_cursor_ex(fd, max_body, raw, raw_pos, req, keep_alive_out, origin_v0, origin_v1, empty_wire, s100);
 }
 
-fn read_request_fast(fd: i64, max_body: i64, raw: u8[>..]&, req: Request&,
+fn read_request_fast(fd: i64, max_body: i64, raw: u8[>..]&, req: RequestSync&,
                      keep_alive_out: bool&, origin_v0: i64&, origin_v1: i64&) -> i32 {
     var pos: i64 = 0;
     let rc = read_request_fast_cursor(fd, max_body, raw, pos, req, keep_alive_out, origin_v0, origin_v1);
@@ -3244,7 +3262,7 @@ fn read_request_fast(fd: i64, max_body: i64, raw: u8[>..]&, req: Request&,
 }
 
 // Append HTTP/1.1 response into `wire` (used for coalesced HTTP/1.1 pipelining burst flushes).
-fn append_response_wire_opts(resp: const Response&, keep_alive: bool, suppress_body: bool, wire: u8[>..]&) {
+fn append_response_wire_opts(resp: const ResponseSync&, keep_alive: bool, suppress_body: bool, wire: u8[>..]&) {
     if resp.streamed { return; }
     let no_body_status = (resp.status >= 100 && resp.status < 200) || resp.status == 204 || resp.status == 304;
     if !suppress_body && resp.status == 200 && resp.headers.len == 0 && resp.content_type[..] == "application/json; charset=utf-8" {
@@ -3277,12 +3295,12 @@ fn append_response_wire_opts(resp: const Response&, keep_alive: bool, suppress_b
     if !suppress_body && !no_body_status && resp.body.len > 0 { wire.append(resp.body[..]); }
 }
 
-fn append_response_wire(resp: const Response&, keep_alive: bool, wire: u8[>..]&) {
+fn append_response_wire(resp: const ResponseSync&, keep_alive: bool, wire: u8[>..]&) {
     append_response_wire_opts(resp, keep_alive, false, wire);
 }
 
 // Single-syscall coalesced fast HTTP/1.1 response writer (1 C call + 1 send() on common 200 JSON path).
-fn write_response_fast_opts(fd: i64, resp: const Response&, keep_alive: bool, suppress_body: bool, wire: u8[>..]&) -> bool {
+fn write_response_fast_opts(fd: i64, resp: const ResponseSync&, keep_alive: bool, suppress_body: bool, wire: u8[>..]&) -> bool {
     if resp.streamed { return true; }
     let no_body_status = (resp.status >= 100 && resp.status < 200) || resp.status == 204 || resp.status == 304;
     if !suppress_body && resp.status == 200 && resp.headers.len == 0 && resp.content_type[..] == "application/json; charset=utf-8" {
@@ -3330,13 +3348,13 @@ fn write_response_fast_opts(fd: i64, resp: const Response&, keep_alive: bool, su
     return fast_send(fd, resp.body[..]) != 0;
 }
 
-fn write_response_fast(fd: i64, resp: const Response&, keep_alive: bool, wire: u8[>..]&) -> bool {
+fn write_response_fast(fd: i64, resp: const ResponseSync&, keep_alive: bool, wire: u8[>..]&) -> bool {
     return write_response_fast_opts(fd, resp, keep_alive, false, wire);
 }
 
 // Fast non-blocking Keep-Alive + Pipelined request step with O(1) cursor and coalesced response buffering.
 // Uses rightmost X-Forwarded-For hop appended by trusted reverse proxy (prevents client-spoofed leftmost IP).
-fn apply_trusted_proxy_ip(fd: i64, req: Request&, cfg: const ServerConfig&) {
+fn apply_trusted_proxy_ip(fd: i64, req: RequestSync&, cfg: const ServerConfig&) {
     let _ = fd;
     // shortcut: keeps default remote_ip when trust_proxy=false because k v0.4.1 libtcc lacks _k_net_peer_addr, upgrade to net::peer_addr when kcl runtime exports it
     if !cfg.trust_proxy { return; }
@@ -3360,7 +3378,7 @@ fn apply_trusted_proxy_ip(fd: i64, req: Request&, cfg: const ServerConfig&) {
 }
 
 fn serve_step_pipe_ex<Handler>(fd: i64, cfg: const ServerConfig&, read_buf: u8[>..]&, raw_pos: i64&,
-                               wire_buf: u8[>..]&, req: Request&, resp: Response&, sent_100: bool&) -> i32 {
+                               wire_buf: u8[>..]&, req: RequestSync&, resp: ResponseSync&, sent_100: bool&) -> i32 {
     var ka = true;
     var ov0: i64 = -1;
     var ov1: i64 = -1;
@@ -3370,14 +3388,14 @@ fn serve_step_pipe_ex<Handler>(fd: i64, cfg: const ServerConfig&, read_buf: u8[>
     if rc == 0 { return 0; }
     resp_reset(resp);
     if rc == -3 {
-        resp_json(resp, 414, "{\"error\":\"uri_too_long\",\"message\":\"Request URI exceeds limit\"}");
+        resp_json(resp, 414, "{\"error\":\"uri_too_long\",\"message\":\"RequestSync URI exceeds limit\"}");
         append_response_wire(resp, false, wire_buf);
         let _ = fast_send(fd, wire_buf[..]);
         wire_buf.clear();
         return 0;
     }
     if rc == -2 {
-        resp_json(resp, 413, "{\"error\":\"payload_too_large\",\"message\":\"Request body exceeds limit\"}");
+        resp_json(resp, 413, "{\"error\":\"payload_too_large\",\"message\":\"RequestSync body exceeds limit\"}");
         append_response_wire(resp, false, wire_buf);
         let _ = fast_send(fd, wire_buf[..]);
         wire_buf.clear();
@@ -3431,14 +3449,14 @@ fn serve_step_pipe_ex<Handler>(fd: i64, cfg: const ServerConfig&, read_buf: u8[>
 }
 
 fn serve_step_pipe<Handler>(fd: i64, cfg: const ServerConfig&, read_buf: u8[>..]&, raw_pos: i64&,
-                            wire_buf: u8[>..]&, req: Request&, resp: Response&) -> i32 {
+                            wire_buf: u8[>..]&, req: RequestSync&, resp: ResponseSync&) -> i32 {
     var s100 = false;
     return serve_step_pipe_ex(fd, cfg, read_buf, raw_pos, wire_buf, req, resp, s100) { rq, rs => Handler(rq, rs); };
 }
 
 // Backwards-compatible wrapper for direct callers of `serve_step_fast`.
 fn serve_step_fast<Handler>(fd: i64, cfg: const ServerConfig&, read_buf: u8[>..]&, wire_buf: u8[>..]&,
-                            req: Request&, resp: Response&) -> i32 {
+                            req: RequestSync&, resp: ResponseSync&) -> i32 {
     var pos: i64 = 0;
     wire_buf.clear();
     let st = serve_step_pipe(fd, cfg, read_buf, pos, wire_buf, req, resp) { rq, rs => Handler(rq, rs); };
@@ -3454,17 +3472,17 @@ fn serve_step_fast<Handler>(fd: i64, cfg: const ServerConfig&, read_buf: u8[>..]
 // Handle a single HTTP/1.1 request on an already-readable socket using caller-owned reusable buffers.
 // Returns: 1 = served & keep-alive stays open, 0 = close connection (EOF, error, or Connection: close).
 fn serve_step<Handler>(peer: i64, cfg: const ServerConfig&, read_buf: u8[>..]&, wire_buf: u8[>..]&,
-                       req: Request&, resp: Response&, served: i32&) -> i32 {
+                       req: RequestSync&, resp: ResponseSync&, served: i32&) -> i32 {
     let rc = read_request_buffered(peer, cfg.max_body_bytes, read_buf, req);
     if rc == 0 { return 0; }
     resp_reset(resp);
     if rc == -3 {
-        resp_json(resp, 414, "{\"error\":\"uri_too_long\",\"message\":\"Request URI exceeds limit\"}");
+        resp_json(resp, 414, "{\"error\":\"uri_too_long\",\"message\":\"RequestSync URI exceeds limit\"}");
         let _ = write_response_ex(peer, resp, false, wire_buf);
         return 0;
     }
     if rc == -2 {
-        resp_json(resp, 413, "{\"error\":\"payload_too_large\",\"message\":\"Request body exceeds limit\"}");
+        resp_json(resp, 413, "{\"error\":\"payload_too_large\",\"message\":\"RequestSync body exceeds limit\"}");
         let _ = write_response_ex(peer, resp, false, wire_buf);
         return 0;
     }
@@ -3497,12 +3515,12 @@ fn serve_step<Handler>(peer: i64, cfg: const ServerConfig&, read_buf: u8[>..]&, 
 }
 
 // Serve up to `cfg.keepalive_max_requests` HTTP/1.1 requests over one TCP socket,
-// reusing Request, Response, read, and write buffers with zero per-request re-allocation.
+// reusing RequestSync, ResponseSync, read, and write buffers with zero per-request re-allocation.
 // Note: Call a helper function inside the trailing `Handler` block rather than `return;`.
 fn serve_connection<Handler>(peer: i64, cfg: const ServerConfig&) -> i32 {
     let _ = net::set_timeout(peer, cfg.read_timeout_ms, cfg.write_timeout_ms);
-    var req = Request { .. };
-    var resp = Response { .. };
+    var req = RequestSync { .. };
+    var resp = ResponseSync { .. };
     var read_buf: u8[>..] = [];
     var wire_buf: u8[>..] = [];
     var served: i32 = 0;
@@ -3521,18 +3539,18 @@ fn serve_connection<Handler>(peer: i64, cfg: const ServerConfig&) -> i32 {
 
 fn serve_one<Handler>(peer: i64, cfg: const ServerConfig&) {
     let _ = net::set_timeout(peer, cfg.read_timeout_ms, cfg.write_timeout_ms);
-    var req = Request { .. };
-    var resp = Response { .. };
+    var req = RequestSync { .. };
+    var resp = ResponseSync { .. };
     var wire_buf: u8[>..] = [];
     let rc = read_request(peer, cfg.max_body_bytes, req);
     if rc == 0 { return; }
     if rc == -3 {
-        resp_json(resp, 414, "{\"error\":\"uri_too_long\",\"message\":\"Request URI exceeds limit\"}");
+        resp_json(resp, 414, "{\"error\":\"uri_too_long\",\"message\":\"RequestSync URI exceeds limit\"}");
         let _ = write_response_ex(peer, resp, false, wire_buf);
         return;
     }
     if rc == -2 {
-        resp_json(resp, 413, "{\"error\":\"payload_too_large\",\"message\":\"Request body exceeds limit\"}");
+        resp_json(resp, 413, "{\"error\":\"payload_too_large\",\"message\":\"RequestSync body exceeds limit\"}");
         let _ = write_response_ex(peer, resp, false, wire_buf);
         return;
     }
@@ -3563,16 +3581,16 @@ fn serve_one<Handler>(peer: i64, cfg: const ServerConfig&) {
 }
 
 // ---------------------------------------------------------------------------
-// Zero-Boilerplate DTO Binding, Struct JSON Response & Declarative Router (v0.4.0)
+// Zero-Boilerplate DTO Binding, Struct JSON ResponseSync & Declarative Router (v0.4.0)
 // Controllers contribute functions to `namespace kboot_routes`:
 //   @kboot_http::Post("/v1/orders")
 //   @kboot_http::RequireRole("member")
 //   @kboot_http::Throttle(60, 60000)
 //   @kboot_http::OpenApi("Create order", "Orders")
-//   fn kboot_routes::create_order(ctx: AppCtx&, req: kboot_http::Request&, resp: kboot_http::Response&)
+//   fn kboot_routes::create_order(ctx: AppCtx&, req: kboot_http::RequestSync&, resp: kboot_http::ResponseSync&)
 // ---------------------------------------------------------------------------
 
-fn bind_json<T>(req: const Request&, resp: Response&, target: T&) -> bool {
+fn bind_json<T>(req: const RequestSync&, resp: ResponseSync&, target: T&) -> bool {
     if !kboot_validation::from_json(req.body[..], target) {
         resp_json(resp, 400, "{\"code\":400,\"error\":\"bad_json\",\"message\":\"request body must be a valid JSON object\"}");
         return false;
@@ -3580,7 +3598,7 @@ fn bind_json<T>(req: const Request&, resp: Response&, target: T&) -> bool {
     return true;
 }
 
-fn bind_and_validate<T>(req: const Request&, resp: Response&, target: T&) -> bool {
+fn bind_and_validate<T>(req: const RequestSync&, resp: ResponseSync&, target: T&) -> bool {
     var bag = kboot_validation::ValidationBag { .. };
     if !kboot_validation::bind_validate_json(req.body[..], target, bag) {
         var out: u8[>..] = [];
@@ -3591,14 +3609,14 @@ fn bind_and_validate<T>(req: const Request&, resp: Response&, target: T&) -> boo
     return true;
 }
 
-fn resp_json_struct<T>(resp: Response&, status: i32, payload: T) {
+fn resp_json_struct<T>(resp: ResponseSync&, status: i32, payload: T) {
     var out: u8[>..] = [];
     kboot_validation::to_json(payload, out);
     resp_json(resp, status, out[..]);
 }
 
 // Conditional GET JSON response with weak ETag (`If-None-Match` -> 304 Not Modified).
-fn resp_json_etag(req: const Request&, resp: Response&, status: i32, body: const u8[:]) {
+fn resp_json_etag(req: const RequestSync&, resp: ResponseSync&, status: i32, body: const u8[:]) {
     let h = hash(body);
     var etag: u8[>..] = [];
     format(etag, "W/\"", body.len, "-", h, "\"");
@@ -3612,18 +3630,18 @@ fn resp_json_etag(req: const Request&, resp: Response&, status: i32, body: const
 }
 
 // Bind URL query string parameters (`?page=2&active=true`) directly into typed struct T.
-fn bind_query<T>(req: const Request&, target: T&) -> i64 {
+fn bind_query<T>(req: const RequestSync&, target: T&) -> i64 {
     if req.long_query.len > 0 { return kboot_validation::from_urlencoded(req.long_query[..], target); }
     return kboot_validation::from_urlencoded(req.query[..], target);
 }
 
 // Bind `application/x-www-form-urlencoded` body into typed struct T.
-fn bind_form<T>(req: const Request&, target: T&) -> i64 {
+fn bind_form<T>(req: const RequestSync&, target: T&) -> i64 {
     return kboot_validation::from_urlencoded(req.body[..], target);
 }
 
 // Bind URL-encoded form body into typed struct T + run all compile-time validation decorators.
-fn bind_form_and_validate<T>(req: const Request&, resp: Response&, target: T&) -> bool {
+fn bind_form_and_validate<T>(req: const RequestSync&, resp: ResponseSync&, target: T&) -> bool {
     let _ = kboot_validation::from_urlencoded(req.body[..], target);
     var bag = kboot_validation::ValidationBag { .. };
     if !kboot_validation::validate(target, bag) {
@@ -3636,8 +3654,8 @@ fn bind_form_and_validate<T>(req: const Request&, resp: Response&, target: T&) -
 }
 
 // Invoke a named `@Middleware("name")` handler declared in `namespace kboot_middleware`.
-fn invoke_named_middleware<Ctx>(ctx: Ctx&, req: Request&, resp: Response&, mw_name: const u8[:]) -> bool {
-    const for <MN, MF, MM> in decorated<Middleware, namespace kboot_middleware> {
+fn invoke_named_middleware_sync<Ctx>(ctx: Ctx&, req: RequestSync&, resp: ResponseSync&, mw_name: const u8[:]) -> bool {
+    const for <MN, MF, MM> in decorated<MiddlewareSync, namespace kboot_middleware> {
         if MM.name == mw_name {
             if !MF(ctx, req, resp) { return false; }
         }
@@ -3652,13 +3670,13 @@ fn path_specificity(pattern: const u8[:]) -> i32 {
     return 0;
 }
 
-fn route_throttle_key(req: const Request&, route_name: const u8[:], out: u8[>..]&) {
+fn route_throttle_key(req: const RequestSync&, route_name: const u8[:], out: u8[>..]&) {
     let client = if req.remote_ip.len > 0 { req.remote_ip[..] } else { "local" };
     format(out, route_name, "|", client);
 }
 
-fn route_check_throttle(rl: RateLimiter&, metrics: kboot_config::Metrics&, req: const Request&,
-                        resp: Response&, route_name: const u8[:], max_req: i64, window_ms: i64) -> bool {
+fn route_check_throttle(rl: RateLimiter&, metrics: kboot_config::Metrics&, req: const RequestSync&,
+                        resp: ResponseSync&, route_name: const u8[:], max_req: i64, window_ms: i64) -> bool {
     var k: u8[>..] = [];
     route_throttle_key(req, route_name, k);
     let rem, allowed = rate_limit_allow(rl, k[..], max_req, window_ms, kboot_ddd::now_ms());
@@ -3676,7 +3694,7 @@ fn route_check_throttle(rl: RateLimiter&, metrics: kboot_config::Metrics&, req: 
     return true;
 }
 
-fn finish_dispatched_route(metrics: kboot_config::Metrics&, resp: Response&, t0_ns: i64) {
+fn finish_dispatched_route(metrics: kboot_config::Metrics&, resp: ResponseSync&, t0_ns: i64) {
     if !resp.streamed {
         resp_apply_security_headers(resp);
     }
@@ -3685,7 +3703,7 @@ fn finish_dispatched_route(metrics: kboot_config::Metrics&, resp: Response&, t0_
 }
 
 // Fast-path pass matcher: pass 0 checks direct `pattern == req.path` first (single memcmp!).
-fn match_route_pass(method: const u8[:], pattern: const u8[:], pass: i32, req: Request&) -> bool {
+fn match_route_pass(method: const u8[:], pattern: const u8[:], pass: i32, req: RequestSync&) -> bool {
     if pass == 0 {
         if pattern != req.path[..] { return false; }
         if path_specificity(pattern) != 0 { return false; }
@@ -3704,8 +3722,8 @@ fn match_route_pass(method: const u8[:], pattern: const u8[:], pass: i32, req: R
 // Guards (@Throttle, @RequireRole, @RequireAuth, @CacheControl, @Deprecated) are compiled
 // ONLY onto routes carrying those decorators (zero overhead on undecorated routes!).
 // Trailing block `CheckAuth`: `{ ctx, req, resp, min_role => bool }` (returns false & sets 401/403 on denial).
-fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics: kboot_config::Metrics&,
-                                           req: Request&, resp: Response&) -> bool {
+fn dispatch_routes_guarded_sync<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics: kboot_config::Metrics&,
+                                           req: RequestSync&, resp: ResponseSync&) -> bool {
     let t0_ns = time_ns();
     kboot_config::metric_inc(metrics, "kboot_http_requests_total", 1);
 
@@ -3713,35 +3731,35 @@ fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics:
         let p_i32 = pass as! i32;
         if req.method[..] == "GET" || req.method[..] == "HEAD" {
             let get_m = req.method[..];
-            const for <Name, Handler, Meta> in decorated<Get, namespace kboot_routes> {
+            const for <Name, Handler, Meta> in decorated<GetSync, namespace kboot_routes> {
                 if match_route_pass(get_m, Meta.path, p_i32, req) {
-                    const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
+                    const for <TN, TF, TM> in decorated<ThrottleSync, namespace kboot_routes> {
                         const if TN == Name {
                             if !route_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
                         }
                     }
-                    const for <RN, RF, RM> in decorated<RequireRole, namespace kboot_routes> {
+                    const for <RN, RF, RM> in decorated<RequireRoleSync, namespace kboot_routes> {
                         const if RN == Name {
                             if !CheckAuth(ctx, req, resp, RM.role) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                         }
                     }
-                    const for <AN, AF, AM> in decorated<RequireAuth, namespace kboot_routes> {
+                    const for <AN, AF, AM> in decorated<RequireAuthSync, namespace kboot_routes> {
                         const if AN == Name {
                             if !CheckAuth(ctx, req, resp, "") { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                         }
                     }
-                    const for <CN, CF, CM> in decorated<CacheControl, namespace kboot_routes> {
+                    const for <CN, CF, CM> in decorated<CacheControlSync, namespace kboot_routes> {
                         const if CN == Name { resp_set_header(resp, "Cache-Control", CM.value); }
                     }
-                    const for <DN, DF, DM> in decorated<Deprecated, namespace kboot_routes> {
+                    const for <DN, DF, DM> in decorated<DeprecatedSync, namespace kboot_routes> {
                         const if DN == Name {
                             resp_set_header(resp, "Deprecation", "true");
                             resp_set_header(resp, "X-Deprecated-Reason", DM.reason);
                         }
                     }
-                    const for <WN, WF, WM> in decorated<UseMiddleware, namespace kboot_routes> {
+                    const for <WN, WF, WM> in decorated<UseMiddlewareSync, namespace kboot_routes> {
                         const if WN == Name {
-                            if !invoke_named_middleware(ctx, req, resp, WM.name) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
+                            if !invoke_named_middleware_sync(ctx, req, resp, WM.name) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                         }
                     }
                     Handler(ctx, req, resp);
@@ -3750,35 +3768,35 @@ fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics:
                 }
             }
         } else if req.method[..] == "POST" {
-            const for <Name, Handler, Meta> in decorated<Post, namespace kboot_routes> {
+            const for <Name, Handler, Meta> in decorated<PostSync, namespace kboot_routes> {
                 if match_route_pass("POST", Meta.path, p_i32, req) {
-                    const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
+                    const for <TN, TF, TM> in decorated<ThrottleSync, namespace kboot_routes> {
                         const if TN == Name {
                             if !route_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
                         }
                     }
-                    const for <RN, RF, RM> in decorated<RequireRole, namespace kboot_routes> {
+                    const for <RN, RF, RM> in decorated<RequireRoleSync, namespace kboot_routes> {
                         const if RN == Name {
                             if !CheckAuth(ctx, req, resp, RM.role) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                         }
                     }
-                    const for <AN, AF, AM> in decorated<RequireAuth, namespace kboot_routes> {
+                    const for <AN, AF, AM> in decorated<RequireAuthSync, namespace kboot_routes> {
                         const if AN == Name {
                             if !CheckAuth(ctx, req, resp, "") { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                         }
                     }
-                    const for <CN, CF, CM> in decorated<CacheControl, namespace kboot_routes> {
+                    const for <CN, CF, CM> in decorated<CacheControlSync, namespace kboot_routes> {
                         const if CN == Name { resp_set_header(resp, "Cache-Control", CM.value); }
                     }
-                    const for <DN, DF, DM> in decorated<Deprecated, namespace kboot_routes> {
+                    const for <DN, DF, DM> in decorated<DeprecatedSync, namespace kboot_routes> {
                         const if DN == Name {
                             resp_set_header(resp, "Deprecation", "true");
                             resp_set_header(resp, "X-Deprecated-Reason", DM.reason);
                         }
                     }
-                    const for <WN, WF, WM> in decorated<UseMiddleware, namespace kboot_routes> {
+                    const for <WN, WF, WM> in decorated<UseMiddlewareSync, namespace kboot_routes> {
                         const if WN == Name {
-                            if !invoke_named_middleware(ctx, req, resp, WM.name) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
+                            if !invoke_named_middleware_sync(ctx, req, resp, WM.name) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                         }
                     }
                     Handler(ctx, req, resp);
@@ -3787,35 +3805,35 @@ fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics:
                 }
             }
         } else if req.method[..] == "PUT" {
-            const for <Name, Handler, Meta> in decorated<Put, namespace kboot_routes> {
+            const for <Name, Handler, Meta> in decorated<PutSync, namespace kboot_routes> {
                 if match_route_pass("PUT", Meta.path, p_i32, req) {
-                    const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
+                    const for <TN, TF, TM> in decorated<ThrottleSync, namespace kboot_routes> {
                         const if TN == Name {
                             if !route_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
                         }
                     }
-                    const for <RN, RF, RM> in decorated<RequireRole, namespace kboot_routes> {
+                    const for <RN, RF, RM> in decorated<RequireRoleSync, namespace kboot_routes> {
                         const if RN == Name {
                             if !CheckAuth(ctx, req, resp, RM.role) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                         }
                     }
-                    const for <AN, AF, AM> in decorated<RequireAuth, namespace kboot_routes> {
+                    const for <AN, AF, AM> in decorated<RequireAuthSync, namespace kboot_routes> {
                         const if AN == Name {
                             if !CheckAuth(ctx, req, resp, "") { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                         }
                     }
-                    const for <CN, CF, CM> in decorated<CacheControl, namespace kboot_routes> {
+                    const for <CN, CF, CM> in decorated<CacheControlSync, namespace kboot_routes> {
                         const if CN == Name { resp_set_header(resp, "Cache-Control", CM.value); }
                     }
-                    const for <DN, DF, DM> in decorated<Deprecated, namespace kboot_routes> {
+                    const for <DN, DF, DM> in decorated<DeprecatedSync, namespace kboot_routes> {
                         const if DN == Name {
                             resp_set_header(resp, "Deprecation", "true");
                             resp_set_header(resp, "X-Deprecated-Reason", DM.reason);
                         }
                     }
-                    const for <WN, WF, WM> in decorated<UseMiddleware, namespace kboot_routes> {
+                    const for <WN, WF, WM> in decorated<UseMiddlewareSync, namespace kboot_routes> {
                         const if WN == Name {
-                            if !invoke_named_middleware(ctx, req, resp, WM.name) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
+                            if !invoke_named_middleware_sync(ctx, req, resp, WM.name) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                         }
                     }
                     Handler(ctx, req, resp);
@@ -3824,35 +3842,35 @@ fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics:
                 }
             }
         } else if req.method[..] == "PATCH" {
-            const for <Name, Handler, Meta> in decorated<Patch, namespace kboot_routes> {
+            const for <Name, Handler, Meta> in decorated<PatchSync, namespace kboot_routes> {
                 if match_route_pass("PATCH", Meta.path, p_i32, req) {
-                    const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
+                    const for <TN, TF, TM> in decorated<ThrottleSync, namespace kboot_routes> {
                         const if TN == Name {
                             if !route_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
                         }
                     }
-                    const for <RN, RF, RM> in decorated<RequireRole, namespace kboot_routes> {
+                    const for <RN, RF, RM> in decorated<RequireRoleSync, namespace kboot_routes> {
                         const if RN == Name {
                             if !CheckAuth(ctx, req, resp, RM.role) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                         }
                     }
-                    const for <AN, AF, AM> in decorated<RequireAuth, namespace kboot_routes> {
+                    const for <AN, AF, AM> in decorated<RequireAuthSync, namespace kboot_routes> {
                         const if AN == Name {
                             if !CheckAuth(ctx, req, resp, "") { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                         }
                     }
-                    const for <CN, CF, CM> in decorated<CacheControl, namespace kboot_routes> {
+                    const for <CN, CF, CM> in decorated<CacheControlSync, namespace kboot_routes> {
                         const if CN == Name { resp_set_header(resp, "Cache-Control", CM.value); }
                     }
-                    const for <DN, DF, DM> in decorated<Deprecated, namespace kboot_routes> {
+                    const for <DN, DF, DM> in decorated<DeprecatedSync, namespace kboot_routes> {
                         const if DN == Name {
                             resp_set_header(resp, "Deprecation", "true");
                             resp_set_header(resp, "X-Deprecated-Reason", DM.reason);
                         }
                     }
-                    const for <WN, WF, WM> in decorated<UseMiddleware, namespace kboot_routes> {
+                    const for <WN, WF, WM> in decorated<UseMiddlewareSync, namespace kboot_routes> {
                         const if WN == Name {
-                            if !invoke_named_middleware(ctx, req, resp, WM.name) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
+                            if !invoke_named_middleware_sync(ctx, req, resp, WM.name) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                         }
                     }
                     Handler(ctx, req, resp);
@@ -3861,35 +3879,35 @@ fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics:
                 }
             }
         } else if req.method[..] == "DELETE" {
-            const for <Name, Handler, Meta> in decorated<Delete, namespace kboot_routes> {
+            const for <Name, Handler, Meta> in decorated<DeleteSync, namespace kboot_routes> {
                 if match_route_pass("DELETE", Meta.path, p_i32, req) {
-                    const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
+                    const for <TN, TF, TM> in decorated<ThrottleSync, namespace kboot_routes> {
                         const if TN == Name {
                             if !route_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
                         }
                     }
-                    const for <RN, RF, RM> in decorated<RequireRole, namespace kboot_routes> {
+                    const for <RN, RF, RM> in decorated<RequireRoleSync, namespace kboot_routes> {
                         const if RN == Name {
                             if !CheckAuth(ctx, req, resp, RM.role) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                         }
                     }
-                    const for <AN, AF, AM> in decorated<RequireAuth, namespace kboot_routes> {
+                    const for <AN, AF, AM> in decorated<RequireAuthSync, namespace kboot_routes> {
                         const if AN == Name {
                             if !CheckAuth(ctx, req, resp, "") { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                         }
                     }
-                    const for <CN, CF, CM> in decorated<CacheControl, namespace kboot_routes> {
+                    const for <CN, CF, CM> in decorated<CacheControlSync, namespace kboot_routes> {
                         const if CN == Name { resp_set_header(resp, "Cache-Control", CM.value); }
                     }
-                    const for <DN, DF, DM> in decorated<Deprecated, namespace kboot_routes> {
+                    const for <DN, DF, DM> in decorated<DeprecatedSync, namespace kboot_routes> {
                         const if DN == Name {
                             resp_set_header(resp, "Deprecation", "true");
                             resp_set_header(resp, "X-Deprecated-Reason", DM.reason);
                         }
                     }
-                    const for <WN, WF, WM> in decorated<UseMiddleware, namespace kboot_routes> {
+                    const for <WN, WF, WM> in decorated<UseMiddlewareSync, namespace kboot_routes> {
                         const if WN == Name {
-                            if !invoke_named_middleware(ctx, req, resp, WM.name) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
+                            if !invoke_named_middleware_sync(ctx, req, resp, WM.name) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                         }
                     }
                     Handler(ctx, req, resp);
@@ -3899,35 +3917,35 @@ fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics:
             }
         }
 
-        const for <Name, Handler, Meta> in decorated<Route, namespace kboot_routes> {
+        const for <Name, Handler, Meta> in decorated<RouteSync, namespace kboot_routes> {
             if match_route_pass(Meta.method, Meta.path, p_i32, req) {
-                const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
+                const for <TN, TF, TM> in decorated<ThrottleSync, namespace kboot_routes> {
                     const if TN == Name {
                         if !route_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
                     }
                 }
-                const for <RN, RF, RM> in decorated<RequireRole, namespace kboot_routes> {
+                const for <RN, RF, RM> in decorated<RequireRoleSync, namespace kboot_routes> {
                     const if RN == Name {
                         if !CheckAuth(ctx, req, resp, RM.role) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                     }
                 }
-                const for <AN, AF, AM> in decorated<RequireAuth, namespace kboot_routes> {
+                const for <AN, AF, AM> in decorated<RequireAuthSync, namespace kboot_routes> {
                     const if AN == Name {
                         if !CheckAuth(ctx, req, resp, "") { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                     }
                 }
-                const for <CN, CF, CM> in decorated<CacheControl, namespace kboot_routes> {
+                const for <CN, CF, CM> in decorated<CacheControlSync, namespace kboot_routes> {
                     const if CN == Name { resp_set_header(resp, "Cache-Control", CM.value); }
                 }
-                const for <DN, DF, DM> in decorated<Deprecated, namespace kboot_routes> {
+                const for <DN, DF, DM> in decorated<DeprecatedSync, namespace kboot_routes> {
                     const if DN == Name {
                         resp_set_header(resp, "Deprecation", "true");
                         resp_set_header(resp, "X-Deprecated-Reason", DM.reason);
                     }
                 }
-                const for <WN, WF, WM> in decorated<UseMiddleware, namespace kboot_routes> {
+                const for <WN, WF, WM> in decorated<UseMiddlewareSync, namespace kboot_routes> {
                     const if WN == Name {
-                        if !invoke_named_middleware(ctx, req, resp, WM.name) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
+                        if !invoke_named_middleware_sync(ctx, req, resp, WM.name) { finish_dispatched_route(metrics, resp, t0_ns); return true; }
                     }
                 }
                 Handler(ctx, req, resp);
@@ -3941,10 +3959,10 @@ fn dispatch_routes_guarded<Ctx, CheckAuth>(ctx: Ctx&, rl: RateLimiter&, metrics:
 }
 
 // Convenience dispatcher for public apps without custom auth/rate-limiter state (fails closed on @RequireAuth/@RequireRole).
-fn dispatch_routes<Ctx>(ctx: Ctx&, req: Request&, resp: Response&) -> bool {
+fn dispatch_routes_sync<Ctx>(ctx: Ctx&, req: RequestSync&, resp: ResponseSync&) -> bool {
     var rl = RateLimiter { .. };
     var metrics = kboot_config::Metrics { .. };
-    return dispatch_routes_guarded(ctx, rl, metrics, req, resp) { c, rq, rs, role =>
+    return dispatch_routes_guarded_sync(ctx, rl, metrics, req, resp) { c, rq, rs, role =>
         let _ = c; let _ = rq; let _ = role;
         resp_error(rs, kboot_ddd::err_unauthorized("authentication required; use dispatch_routes_guarded for protected routes"));
         false
@@ -3985,6 +4003,24 @@ fn collect_route_meta(handler_name: const u8[:]) -> RouteMetaInfo {
     const for <N, F, M> in decorated<Throttle, namespace kboot_routes> {
         if N == handler_name { info.throttle_max = M.max_requests; info.throttle_win_ms = M.window_ms; }
     }
+    const for <N, F, M> in decorated<RequireAuthSync, namespace kboot_routes> {
+        if N == handler_name { info.requires_auth = true; }
+    }
+    const for <N, F, M> in decorated<RequireRoleSync, namespace kboot_routes> {
+        if N == handler_name { info.requires_auth = true; info.role = kboot_ddd::clip(M.role, 31); }
+    }
+    const for <N, F, M> in decorated<OpenApiSync, namespace kboot_routes> {
+        if N == handler_name {
+            info.summary = kboot_ddd::clip(M.summary, 127);
+            info.tag = kboot_ddd::clip(M.tag, 63);
+        }
+    }
+    const for <N, F, M> in decorated<DeprecatedSync, namespace kboot_routes> {
+        if N == handler_name { info.deprecated = true; }
+    }
+    const for <N, F, M> in decorated<ThrottleSync, namespace kboot_routes> {
+        if N == handler_name { info.throttle_max = M.max_requests; info.throttle_win_ms = M.window_ms; }
+    }
     return info;
 }
 
@@ -4017,6 +4053,12 @@ fn routes_manifest_json(out: u8[>..]&) {
     const for <N, F, M> in decorated<Patch, namespace kboot_routes> { append_route_manifest_item(out, count, "PATCH", M.path, N); }
     const for <N, F, M> in decorated<Delete, namespace kboot_routes> { append_route_manifest_item(out, count, "DELETE", M.path, N); }
     const for <N, F, M> in decorated<Route, namespace kboot_routes> { append_route_manifest_item(out, count, M.method, M.path, N); }
+    const for <N, F, M> in decorated<GetSync, namespace kboot_routes> { append_route_manifest_item(out, count, "GET", M.path, N); }
+    const for <N, F, M> in decorated<PostSync, namespace kboot_routes> { append_route_manifest_item(out, count, "POST", M.path, N); }
+    const for <N, F, M> in decorated<PutSync, namespace kboot_routes> { append_route_manifest_item(out, count, "PUT", M.path, N); }
+    const for <N, F, M> in decorated<PatchSync, namespace kboot_routes> { append_route_manifest_item(out, count, "PATCH", M.path, N); }
+    const for <N, F, M> in decorated<DeleteSync, namespace kboot_routes> { append_route_manifest_item(out, count, "DELETE", M.path, N); }
+    const for <N, F, M> in decorated<RouteSync, namespace kboot_routes> { append_route_manifest_item(out, count, M.method, M.path, N); }
     out.push(']');
 }
 
@@ -4091,6 +4133,12 @@ fn openapi_json(title: const u8[:], version: const u8[:], out: u8[>..]&) {
     const for <N, F, M> in decorated<Patch, namespace kboot_routes> { openapi_add_unique_path(paths, M.path); }
     const for <N, F, M> in decorated<Delete, namespace kboot_routes> { openapi_add_unique_path(paths, M.path); }
     const for <N, F, M> in decorated<Route, namespace kboot_routes> { openapi_add_unique_path(paths, M.path); }
+    const for <N, F, M> in decorated<GetSync, namespace kboot_routes> { openapi_add_unique_path(paths, M.path); }
+    const for <N, F, M> in decorated<PostSync, namespace kboot_routes> { openapi_add_unique_path(paths, M.path); }
+    const for <N, F, M> in decorated<PutSync, namespace kboot_routes> { openapi_add_unique_path(paths, M.path); }
+    const for <N, F, M> in decorated<PatchSync, namespace kboot_routes> { openapi_add_unique_path(paths, M.path); }
+    const for <N, F, M> in decorated<DeleteSync, namespace kboot_routes> { openapi_add_unique_path(paths, M.path); }
+    const for <N, F, M> in decorated<RouteSync, namespace kboot_routes> { openapi_add_unique_path(paths, M.path); }
 
     out.append("{\"openapi\":\"3.1.0\",\"info\":{\"title\":");
     json::format_string(out, title);
@@ -4109,6 +4157,18 @@ fn openapi_json(title: const u8[:], version: const u8[:], out: u8[>..]&) {
         const for <N, F, M> in decorated<Patch, namespace kboot_routes> { if M.path == p { openapi_emit_op(out, oc, "patch", p, N); } }
         const for <N, F, M> in decorated<Delete, namespace kboot_routes> { if M.path == p { openapi_emit_op(out, oc, "delete", p, N); } }
         const for <N, F, M> in decorated<Route, namespace kboot_routes> {
+            if M.path == p && M.method != "*" {
+                var lm: u8[>..] = [];
+                for c in M.method { lm.push(ascii_lower(c)); }
+                openapi_emit_op(out, oc, lm[..], p, N);
+            }
+        }
+        const for <N, F, M> in decorated<GetSync, namespace kboot_routes> { if M.path == p { openapi_emit_op(out, oc, "get", p, N); } }
+        const for <N, F, M> in decorated<PostSync, namespace kboot_routes> { if M.path == p { openapi_emit_op(out, oc, "post", p, N); } }
+        const for <N, F, M> in decorated<PutSync, namespace kboot_routes> { if M.path == p { openapi_emit_op(out, oc, "put", p, N); } }
+        const for <N, F, M> in decorated<PatchSync, namespace kboot_routes> { if M.path == p { openapi_emit_op(out, oc, "patch", p, N); } }
+        const for <N, F, M> in decorated<DeleteSync, namespace kboot_routes> { if M.path == p { openapi_emit_op(out, oc, "delete", p, N); } }
+        const for <N, F, M> in decorated<RouteSync, namespace kboot_routes> {
             if M.path == p && M.method != "*" {
                 var lm: u8[>..] = [];
                 for c in M.method { lm.push(ascii_lower(c)); }
@@ -4159,7 +4219,7 @@ fn http_random_hex(n_bytes: i64, out: u8[>..]&) {
 }
 
 // Parse W3C Trace Context (`traceparent: 00-<32hex>-<16hex>-<2hex>`) or mint a fresh trace/span.
-fn req_extract_traceparent(req: const Request&, ctx_out: TraceContext&) -> bool {
+fn req_extract_traceparent(req: const RequestSync&, ctx_out: TraceContext&) -> bool {
     let hdr = trim(req_header(req, "traceparent"));
     var child_span: u8[>..] = [];
     http_random_hex(8, child_span);
@@ -4200,20 +4260,20 @@ fn traceparent_format(ctx: const TraceContext&, out: u8[>..]&) {
     out.append(if ctx.sampled { "-01" } else { "-00" });
 }
 
-fn resp_set_traceparent(resp: Response&, ctx: const TraceContext&) {
+fn resp_set_traceparent(resp: ResponseSync&, ctx: const TraceContext&) {
     var val: u8[>..] = [];
     traceparent_format(ctx, val);
     resp_set_header(resp, "traceparent", val[..]);
 }
 
 // Extract and validate Kense OS tenant headers (`X-Kense-Org`, `X-Kense-Project`, `X-Kense-Actor`,
-// `X-Kense-Policy-Epoch`, `X-Request-Id`, `Idempotency-Key`) for strict project isolation.
-fn req_extract_project_scope(req: const Request&, scope_out: kboot_ddd::ProjectScope&) -> kboot_ddd::DomainError {
+// `X-Kense-Policy-Epoch`, `X-RequestSync-Id`, `Idempotency-Key`) for strict project isolation.
+fn req_extract_project_scope(req: const RequestSync&, scope_out: kboot_ddd::ProjectScope&) -> kboot_ddd::DomainError {
     let org = trim(req_header(req, "X-Kense-Org"));
     let proj = trim(req_header(req, "X-Kense-Project"));
     let actor = trim(req_header(req, "X-Kense-Actor"));
     let epoch_s = trim(req_header(req, "X-Kense-Policy-Epoch"));
-    let hdr_rid = trim(req_header(req, "X-Request-Id"));
+    let hdr_rid = trim(req_header(req, "X-RequestSync-Id"));
     let idem = trim(req_header(req, "Idempotency-Key"));
 
     var epoch: i64 = 0;
@@ -4240,14 +4300,14 @@ fn req_extract_project_scope(req: const Request&, scope_out: kboot_ddd::ProjectS
     return kboot_ddd::ok_err();
 }
 
-fn resp_set_project_headers(resp: Response&, scope: const kboot_ddd::ProjectScope&) {
+fn resp_set_project_headers(resp: ResponseSync&, scope: const kboot_ddd::ProjectScope&) {
     resp_set_header(resp, "X-Kense-Org", scope.org_id[..]);
     resp_set_header(resp, "X-Kense-Project", scope.project_id[..]);
     var ep: u8[>..] = [];
     format(ep, scope.policy_epoch);
     resp_set_header(resp, "X-Kense-Policy-Epoch", ep[..]);
     if scope.request_id.len > 0 {
-        resp_set_header(resp, "X-Request-Id", scope.request_id[..]);
+        resp_set_header(resp, "X-RequestSync-Id", scope.request_id[..]);
     }
 }
 
@@ -4504,7 +4564,7 @@ fn tls_server_handshake_mtls(fd: i64, store: const TlsCertStore&, ch: tls::Chann
 }
 
 // Serve a single HTTP/1.1 request over an accepted Pure-K RFC 8446 TLS 1.3 (+ optional mTLS) TCP socket.
-// Populates `X-Kboot-Mtls-Cn`, `X-Kboot-Mtls-Org`, and `X-Kboot-Tls-Gen` on the Request for handlers.
+// Populates `X-Kboot-Mtls-Cn`, `X-Kboot-Mtls-Org`, and `X-Kboot-Tls-Gen` on the RequestSync for handlers.
 fn tls_serve_http_once<Handler>(peer: i64, store: const TlsCertStore&, timeout_ms: i32 = 5000) -> bool {
     let _ = net::set_timeout(peer, timeout_ms, timeout_ms);
     var ch = tls::Channel { .. };
@@ -4526,7 +4586,7 @@ fn tls_serve_http_once<Handler>(peer: i64, store: const TlsCertStore&, timeout_m
         raw.append(chunk[..]);
     }
 
-    var req = Request { sock: peer, .. };
+    var req = RequestSync { sock: peer, .. };
     let head = raw[..hdr_end];
     let first_nl = find(head, "\r\n");
     let req_line = if first_nl < 0 { head } else { head[..first_nl] };
@@ -4590,7 +4650,7 @@ fn tls_serve_http_once<Handler>(peer: i64, store: const TlsCertStore&, timeout_m
         if take > 0 { req.body.append(raw[body_start..body_start + take]); }
     }
 
-    var resp = Response { .. };
+    var resp = ResponseSync { .. };
     Handler(req, resp);
 
     var wire: u8[>..] = [];
@@ -4605,7 +4665,7 @@ fn tls_serve_http_once<Handler>(peer: i64, store: const TlsCertStore&, timeout_m
     return tls::send(peer, ch, wire[..]);
 }
 
-// Pure-K RFC 8446 TLS 1.3 (+ optional mTLS) HTTPS Client Request.
+// Pure-K RFC 8446 TLS 1.3 (+ optional mTLS) HTTPS Client RequestSync.
 fn tls_client_http_request(host: const u8[:], port: i32, sni_host: const u8[:],
                            ca_cert_der: const u8[:], client_cert_der: const u8[:],
                            client_key_sec1: const u8[:], method: const u8[:], target: const u8[:],
@@ -4680,7 +4740,7 @@ fn ops_ct_eq(a: const u8[:], b: const u8[:]) -> bool {
 
 // Handle standard Kense OS / Actuator operational endpoints. Returns true if the path was handled.
 // `/_kboot/diagnostics` requires a non-empty `ops_token` matched via `Authorization: Bearer <token>`.
-fn handle_ops_endpoint(req: const Request&, resp: Response&, service_name: const u8[:],
+fn handle_ops_endpoint(req: const RequestSync&, resp: ResponseSync&, service_name: const u8[:],
                        version: const u8[:], ready: bool, ops_token: const u8[:],
                        cfg: const kboot_config::Config&, m: const kboot_config::Metrics&) -> bool {
     let p = req.path[..];
@@ -4764,7 +4824,7 @@ fn ts_emit_route_method(out: u8[>..]&, method_upper: const u8[:], path: const u8
         if params.len > 0 { out.append(", "); }
         out.append("body?: unknown");
     }
-    out.append("): Promise<Response> {\n    const url = `${this.baseUrl}");
+    out.append("): Promise<ResponseSync> {\n    const url = `${this.baseUrl}");
     // Interpolate :param / {param} into JS template literal
     var i: i64 = 0;
     while i < path.len {
@@ -4794,7 +4854,7 @@ fn openapi_ts_sdk(client_name: const u8[:], out: u8[>..]&) {
         "// Auto-generated by KBoot compile-time OpenAPI 3.1 route reflection\n",
         "export class ", cname, " {\n",
         "  constructor(private baseUrl: string, private token?: string) {}\n",
-        "  private async request(method: string, url: string, body?: unknown): Promise<Response> {\n",
+        "  private async request(method: string, url: string, body?: unknown): Promise<ResponseSync> {\n",
         "    const headers: Record<string, string> = { \"Accept\": \"application/json\" };\n",
         "    if (this.token) headers[\"Authorization\"] = `Bearer ${this.token}`;\n",
         "    if (body !== undefined) headers[\"Content-Type\"] = \"application/json\";\n",
@@ -4813,7 +4873,7 @@ fn openapi_ts_sdk(client_name: const u8[:], out: u8[>..]&) {
 }
 
 // Serve `/openapi.json`, interactive `/docs` HTML viewer, and live `/sdk.ts` TypeScript client.
-fn handle_openapi_endpoints(req: const Request&, resp: Response&,
+fn handle_openapi_endpoints(req: const RequestSync&, resp: ResponseSync&,
                             title: const u8[:], version: const u8[:],
                             client_name: const u8[:] = "KBootClient") -> bool {
     let p = req.path[..];
@@ -4854,7 +4914,7 @@ fn handle_openapi_endpoints(req: const Request&, resp: Response&,
 }
 
 // Serve byte payload with RFC 9110 ETag (`304 Not Modified`) and Byte-Range (`206 Partial Content` / `416`).
-fn resp_serve_bytes_range(req: const Request&, resp: Response&,
+fn resp_serve_bytes_range(req: const RequestSync&, resp: ResponseSync&,
                           content_type: const u8[:], data: const u8[:], etag: const u8[:]) {
     resp_set_header(resp, "Accept-Ranges", "bytes");
     if etag.len > 0 {
@@ -4929,8 +4989,8 @@ fn resp_serve_bytes_range(req: const Request&, resp: Response&,
     resp.handled = true;
 }
 
-// MockMvc-style in-process Request initializer and assertion helper for declarative HTTP tests.
-fn test_req_init(req: Request&, method: const u8[:], target: const u8[:], body: const u8[:], bearer: const u8[:] = "") {
+// MockMvc-style in-process RequestSync initializer and assertion helper for declarative HTTP tests.
+fn test_req_init(req: RequestSync&, method: const u8[:], target: const u8[:], body: const u8[:], bearer: const u8[:] = "") {
     req_reset(req);
     req.method = kboot_ddd::clip(method, 15);
     req.raw_target = kboot_ddd::clip(target, 1023);
@@ -4952,8 +5012,8 @@ fn test_req_init(req: Request&, method: const u8[:], target: const u8[:], body: 
     }
 }
 
-fn test_dispatch_assert<Handler>(req: const Request&, expect_status: i32,
-                                 must_contain: const u8[:], resp_out: Response&) -> bool {
+fn test_dispatch_assert<Handler>(req: const RequestSync&, expect_status: i32,
+                                 must_contain: const u8[:], resp_out: ResponseSync&) -> bool {
     resp_out.status = 200;
     resp_out.headers.clear();
     resp_out.body.clear();
@@ -4981,7 +5041,7 @@ fn tcp_close(sock: i64) { net::close(sock); }
 
 // Auto-instrument an HTTP handler: extracts W3C traceparent, records latency histogram + metrics + OTLP span,
 // echoes `traceparent` on response, and formats an MDC JSON log line into `log_line_out`.
-fn obs_wrap_handler<Handler>(req: const Request&, resp: Response&, service: const u8[:],
+fn obs_wrap_handler<Handler>(req: const RequestSync&, resp: ResponseSync&, service: const u8[:],
                              logger: const kboot_config::Logger&, hist: kboot_config::LatencyHist&,
                              metrics: kboot_config::Metrics&, batcher: kboot_config::OtlpBatcher&,
                              log_line_out: u8[>..]&) {
@@ -5019,7 +5079,7 @@ fn obs_wrap_handler<Handler>(req: const Request&, resp: Response&, service: cons
         span_id: kboot_ddd::clip(tctx.span_id[..], 16),
         org_id: kboot_ddd::clip(req_header(req, "X-Kense-Org"), 63),
         project_id: kboot_ddd::clip(req_header(req, "X-Kense-Project"), 63),
-        request_id: kboot_ddd::clip(req_header(req, "X-Request-Id"), 63),
+        request_id: kboot_ddd::clip(req_header(req, "X-RequestSync-Id"), 63),
         actor_id: kboot_ddd::clip(req_header(req, "X-Kense-Actor"), 63),
     };
     let lvl = if resp.status >= 500 { kboot_config::LOG_ERROR } else { kboot_config::LOG_INFO };
@@ -5161,23 +5221,19 @@ async fn tcp_socket_accept_async(listener_fd: i64, timeout_ms: i32) -> TcpSocket
     return TcpSocket { fd: fd };
 }
 
-// Compile-time Async HTTP Route Decorators (`on async fn` — zero-reflection monomorphized async dispatch).
-decorator AsyncGet(path: const u8[:]) on async fn;
-decorator AsyncPost(path: const u8[:]) on async fn;
-decorator AsyncPut(path: const u8[:]) on async fn;
-decorator AsyncPatch(path: const u8[:]) on async fn;
-decorator AsyncDelete(path: const u8[:]) on async fn;
-decorator AsyncRoute(method: const u8[:], path: const u8[:]) on async fn;
-
-// Fixed-layout (`AK_FIXED`), zero-allocation Async Request & Response structs:
-// 100% borrowable across `await` points in `async fn` handlers & `@AsyncGet/@AsyncPost` routes!
-struct AsyncRequest {
+// Fixed-layout (`AK_FIXED`), `using`-disposable Async-First Request & Response structs:
+// 100% borrowable across `await` points in `async fn` handlers & `@Get/@Post/...` routes!
+// Fast inline buffers (8 KB req / 16 KB resp) avoid heap allocation on 99.9% of requests,
+// with automatic heap overflow (`body_ext_ptr`) deterministically freed by `dispose()`.
+struct Request {
     method: u8[16] = [0; 16],
     method_len: i32 = 0,
     path: u8[256] = [0; 256],
     path_len: i32 = 0,
-    query: u8[256] = [0; 256],
+    query: u8[1024] = [0; 1024],
     query_len: i32 = 0,
+    remote_ip: u8[64] = [0; 64],
+    remote_ip_len: i32 = 0,
     auth: u8[256] = [0; 256],
     auth_len: i32 = 0,
     org_id: u8[64] = [0; 64],
@@ -5189,20 +5245,55 @@ struct AsyncRequest {
     mtls_cn: u8[64] = [0; 64],
     mtls_cn_len: i32 = 0,
     tls_gen: i64 = 0,
+    sock: i64 = -1,
     param0: u8[128] = [0; 128],
     param0_len: i32 = 0,
-    body: u8[2048] = [0; 2048],
+    param_buf: u8[512] = [0; 512],
+    param_buf_len: i32 = 0,
+    param_k0: i32[8] = [0; 8],
+    param_k1: i32[8] = [0; 8],
+    param_v0: i32[8] = [0; 8],
+    param_v1: i32[8] = [0; 8],
+    param_count: i32 = 0,
+    raw_hdrs: u8[4096] = [0; 4096],
+    raw_hdrs_len: i32 = 0,
+    body: u8[8192] = [0; 8192],
     body_len: i32 = 0,
+    body_ext_ptr: u64 = 0,
+    body_ext_len: i64 = 0,
 }
 
-struct AsyncResponse {
+struct Response {
     status: i32 = 200,
     content_type: u8[128] = [0; 128],
     content_type_len: i32 = 0,
-    extra_headers: u8[512] = [0; 512],
+    extra_headers: u8[2048] = [0; 2048],
     extra_headers_len: i32 = 0,
-    body: u8[3072] = [0; 3072],
+    body: u8[16384] = [0; 16384],
     body_len: i32 = 0,
+    body_ext_ptr: u64 = 0,
+    body_ext_len: i64 = 0,
+    streamed: bool = false,
+    handled: bool = false,
+}
+
+type AsyncRequest = Request;
+type AsyncResponse = Response;
+
+fn dispose(req: Request&) {
+    if req.body_ext_ptr != 0 {
+        ffi::free(req.body_ext_ptr);
+        req.body_ext_ptr = 0;
+        req.body_ext_len = 0;
+    }
+}
+
+fn dispose(resp: Response&) {
+    if resp.body_ext_ptr != 0 {
+        ffi::free(resp.body_ext_ptr);
+        resp.body_ext_ptr = 0;
+        resp.body_ext_len = 0;
+    }
 }
 
 fn async_copy_fixed(dst: u8[:], len_out: i32&, src: const u8[:]) {
@@ -5211,17 +5302,477 @@ fn async_copy_fixed(dst: u8[:], len_out: i32&, src: const u8[:]) {
     len_out = n as! i32;
 }
 
-fn async_resp_json(resp: AsyncResponse&, status: i32, body: const u8[:]) {
-    resp.status = status;
-    async_copy_fixed(resp.content_type[..], resp.content_type_len, "application/json; charset=utf-8");
-    async_copy_fixed(resp.body[..], resp.body_len, body);
+fn req_set_body(req: Request&, src: const u8[:]) {
+    if req.body_ext_ptr != 0 {
+        ffi::free(req.body_ext_ptr);
+        req.body_ext_ptr = 0;
+        req.body_ext_len = 0;
+    }
+    if src.len <= req.body.len {
+        async_copy_fixed(req.body[..], req.body_len, src);
+    } else {
+        req.body_len = 0;
+        let p = ffi::alloc(src.len);
+        if p != 0 {
+            for i in src.len { ffi::store_u8(p + (i as u64), src[i]); }
+            req.body_ext_ptr = p;
+            req.body_ext_len = src.len;
+        }
+    }
 }
 
-fn async_match_route(method: const u8[:], pattern: const u8[:], req: AsyncRequest&) -> bool {
-    if method != "*" && req.method[..req.method_len] != method { return false; }
+fn resp_set_body(resp: Response&, src: const u8[:]) {
+    if resp.body_ext_ptr != 0 {
+        ffi::free(resp.body_ext_ptr);
+        resp.body_ext_ptr = 0;
+        resp.body_ext_len = 0;
+    }
+    if src.len <= resp.body.len {
+        async_copy_fixed(resp.body[..], resp.body_len, src);
+    } else {
+        resp.body_len = 0;
+        let p = ffi::alloc(src.len);
+        if p != 0 {
+            for i in src.len { ffi::store_u8(p + (i as u64), src[i]); }
+            resp.body_ext_ptr = p;
+            resp.body_ext_len = src.len;
+        }
+    }
+}
+
+fn req_body_copy(req: const Request&, out: u8[>..]&) -> i64 {
+    out.clear();
+    if req.body_ext_ptr != 0 && req.body_ext_len > 0 {
+        let _ = ffi::bytes(req.body_ext_ptr, req.body_ext_len, out);
+        return out.len;
+    }
+    if req.body_len > 0 {
+        out.append(req.body[..req.body_len]);
+    }
+    return out.len;
+}
+
+fn resp_body_copy(resp: const Response&, out: u8[>..]&) -> i64 {
+    out.clear();
+    if resp.body_ext_ptr != 0 && resp.body_ext_len > 0 {
+        let _ = ffi::bytes(resp.body_ext_ptr, resp.body_ext_len, out);
+        return out.len;
+    }
+    if resp.body_len > 0 {
+        out.append(resp.body[..resp.body_len]);
+    }
+    return out.len;
+}
+
+fn method_str(req: const Request&) -> const u8[:] { return req.method[..req.method_len]; }
+fn path_str(req: const Request&) -> const u8[:] { return req.path[..req.path_len]; }
+fn body_str(req: const Request&) -> const u8[:] { return req.body[..req.body_len]; }
+
+fn req_set_header(req: Request&, name: const u8[:], value: const u8[:]) {
+    if eq_fold(name, "Authorization") { async_copy_fixed(req.auth[..], req.auth_len, value); }
+    else if eq_fold(name, "X-Kense-Org") { async_copy_fixed(req.org_id[..], req.org_id_len, value); }
+    else if eq_fold(name, "X-Kense-Project") { async_copy_fixed(req.project_id[..], req.project_id_len, value); }
+    else if eq_fold(name, "traceparent") { async_copy_fixed(req.traceparent[..], req.traceparent_len, value); }
+    var cur: u8[>..] = [];
+    if req.raw_hdrs_len > 0 { cur.append(req.raw_hdrs[..req.raw_hdrs_len]); }
+    format(cur, name, ": ", value, "\r\n");
+    async_copy_fixed(req.raw_hdrs[..], req.raw_hdrs_len, cur[..]);
+}
+
+fn make_request(method: const u8[:], target: const u8[:], body: const u8[:] = "") -> Request {
+    var req = Request { .. };
+    async_copy_fixed(req.method[..], req.method_len, method);
+    let qm = find(target, "?");
+    if qm >= 0 {
+        async_copy_fixed(req.path[..], req.path_len, target[..qm]);
+        async_copy_fixed(req.query[..], req.query_len, target[qm + 1..]);
+    } else {
+        async_copy_fixed(req.path[..], req.path_len, target);
+    }
+    async_copy_fixed(req.remote_ip[..], req.remote_ip_len, "127.0.0.1");
+    if body.len > 0 { req_set_body(req, body); }
+    return req;
+}
+
+fn req_push_param(req: Request&, name: const u8[:], val: const u8[:]) {
+    if req.param_count == 0 {
+        async_copy_fixed(req.param0[..], req.param0_len, val);
+    }
+    if req.param_count >= 8 { return; }
+    let need = name.len + val.len;
+    let cur = req.param_buf_len as i64;
+    if cur + need > req.param_buf.len { return; }
+    let idx = req.param_count;
+    let k0 = cur;
+    for i in name.len { req.param_buf[k0 + i] = name[i]; }
+    let k1 = k0 + name.len;
+    let v0 = k1;
+    for i in val.len { req.param_buf[v0 + i] = val[i]; }
+    let v1 = v0 + val.len;
+    req.param_k0[idx] = k0 as! i32;
+    req.param_k1[idx] = k1 as! i32;
+    req.param_v0[idx] = v0 as! i32;
+    req.param_v1[idx] = v1 as! i32;
+    req.param_buf_len = v1 as! i32;
+    req.param_count = idx + 1;
+}
+
+fn param(req: const Request&, name: const u8[:]) -> const u8[:] {
+    for i in req.param_count {
+        if req.param_buf[req.param_k0[i]..req.param_k1[i]] == name {
+            return req.param_buf[req.param_v0[i]..req.param_v1[i]];
+        }
+    }
+    if name == "0" && req.param0_len > 0 { return req.param0[..req.param0_len]; }
+    return "";
+}
+
+fn header(req: const Request&, name: const u8[:]) -> const u8[:] {
+    if eq_fold(name, "Authorization") && req.auth_len > 0 { return req.auth[..req.auth_len]; }
+    if eq_fold(name, "X-Kense-Org") && req.org_id_len > 0 { return req.org_id[..req.org_id_len]; }
+    if eq_fold(name, "X-Kense-Project") && req.project_id_len > 0 { return req.project_id[..req.project_id_len]; }
+    if eq_fold(name, "traceparent") && req.traceparent_len > 0 { return req.traceparent[..req.traceparent_len]; }
+    if req.raw_hdrs_len <= 0 { return ""; }
+    let raw = req.raw_hdrs[..req.raw_hdrs_len];
+    var pos: i64 = 0;
+    while pos < raw.len {
+        let nl = find(raw[pos..], "\r\n");
+        let end = if nl < 0 { raw.len } else { pos + nl };
+        let line = raw[pos..end];
+        let col = find(line, ":");
+        if col > 0 && eq_fold(trim(line[..col]), name) {
+            return trim(line[col + 1..]);
+        }
+        if nl < 0 { break; }
+        pos = end + 2;
+    }
+    return "";
+}
+
+fn bearer_token(req: const Request&) -> const u8[:] {
+    let h = trim(header(req, "Authorization"));
+    if h.len > 7 && eq_fold(h[..7], "Bearer ") {
+        return trim(h[7..]);
+    }
+    return "";
+}
+
+fn query_str(req: const Request&, key: const u8[:]) -> const u8[:] {
+    if req.query_len <= 0 { return ""; }
+    let qs = req.query[..req.query_len];
+    var pos: i64 = 0;
+    while pos < qs.len {
+        let amp = find(qs[pos..], "&");
+        let end = if amp < 0 { qs.len } else { pos + amp };
+        let pair = qs[pos..end];
+        let eq = find(pair, "=");
+        if eq > 0 && pair[..eq] == key {
+            return pair[eq + 1..];
+        }
+        if amp < 0 { break; }
+        pos = end + 1;
+    }
+    return "";
+}
+
+fn query_int(req: const Request&, key: const u8[:], default_val: i64) -> i64 {
+    let raw = trim(query_str(req, key));
+    if raw.len == 0 { return default_val; }
+    let v, ok = parse_int(raw, 10);
+    return if ok { v } else { default_val };
+}
+
+fn set_status(resp: Response&, status: i32) -> Response& {
+    resp.status = status;
+    return resp;
+}
+
+fn header(resp: Response&, name: const u8[:], value: const u8[:]) -> Response& {
+    if has_ctl_header_char(name) || has_ctl_header_char(value) { return resp; }
+    var line: u8[>..] = [];
+    format(line, name, ": ", value, "\r\n");
+    async_resp_append_header(resp, line[..]);
+    return resp;
+}
+
+fn async_resp_json(resp: Response&, status: i32, body: const u8[:]) {
+    resp.status = status;
+    async_copy_fixed(resp.content_type[..], resp.content_type_len, "application/json; charset=utf-8");
+    resp_set_body(resp, body);
+}
+
+fn json(resp: Response&, status: i32, body: const u8[:]) -> Response& {
+    async_resp_json(resp, status, body);
+    return resp;
+}
+
+fn json_struct<T>(resp: Response&, status: i32, payload: T) -> Response& {
+    var out: u8[>..] = [];
+    kboot_validation::to_json(payload, out);
+    async_resp_json(resp, status, out[..]);
+    return resp;
+}
+
+fn text(resp: Response&, status: i32, body: const u8[:]) -> Response& {
+    resp.status = status;
+    async_copy_fixed(resp.content_type[..], resp.content_type_len, "text/plain; charset=utf-8");
+    resp_set_body(resp, body);
+    return resp;
+}
+
+fn html(resp: Response&, status: i32, body: const u8[:]) -> Response& {
+    resp.status = status;
+    async_copy_fixed(resp.content_type[..], resp.content_type_len, "text/html; charset=utf-8");
+    resp_set_body(resp, body);
+    return resp;
+}
+
+fn empty(resp: Response&, status: i32) -> Response& {
+    resp.status = status;
+    resp.content_type_len = 0;
+    resp_set_body(resp, "");
+    return resp;
+}
+
+fn error(resp: Response&, err: kboot_ddd::DomainError) -> Response& {
+    var out: u8[>..] = [];
+    kboot_ddd::format_error_json(err, out);
+    async_resp_json(resp, kboot_ddd::error_http_status(err), out[..]);
+    return resp;
+}
+
+fn bind_json<T>(req: const Request&, resp: Response&, target: T&) -> bool {
+    var b: u8[>..] = [];
+    let _ = req_body_copy(req, b);
+    if !kboot_validation::from_json(b[..], target) {
+        let _ = resp.json(400, "{\"code\":400,\"error\":\"bad_json\",\"message\":\"request body must be a valid JSON object\"}");
+        return false;
+    }
+    return true;
+}
+
+fn bind_and_validate<T>(req: const Request&, resp: Response&, target: T&) -> bool {
+    var b: u8[>..] = [];
+    let _ = req_body_copy(req, b);
+    var bag = kboot_validation::ValidationBag { .. };
+    if !kboot_validation::bind_validate_json(b[..], target, bag) {
+        var out: u8[>..] = [];
+        kboot_validation::bag_format_422_json(bag, out);
+        let _ = resp.json(422, out[..]);
+        return false;
+    }
+    return true;
+}
+
+fn bind_query<T>(req: const Request&, target: T&) -> i64 {
+    return kboot_validation::from_urlencoded(req.query[..req.query_len], target);
+}
+
+fn bind_form<T>(req: const Request&, target: T&) -> i64 {
+    var b: u8[>..] = [];
+    let _ = req_body_copy(req, b);
+    return kboot_validation::from_urlencoded(b[..], target);
+}
+
+fn bind_form_and_validate<T>(req: const Request&, resp: Response&, target: T&) -> bool {
+    var b: u8[>..] = [];
+    let _ = req_body_copy(req, b);
+    let _ = kboot_validation::from_urlencoded(b[..], target);
+    var bag = kboot_validation::ValidationBag { .. };
+    if !kboot_validation::validate(target, bag) {
+        var out: u8[>..] = [];
+        kboot_validation::bag_format_422_json(bag, out);
+        let _ = resp.json(422, out[..]);
+        return false;
+    }
+    return true;
+}
+
+fn req_extract_traceparent(req: const Request&, ctx_out: TraceContext&) -> bool {
+    let hdr = trim(header(req, "traceparent"));
+    var child_span: u8[>..] = [];
+    http_random_hex(8, child_span);
+    if hdr.len == 55 && hdr[0] == '0' && hdr[1] == '0' && hdr[2] == '-' &&
+       hdr[35] == '-' && hdr[52] == '-' {
+        let tid = hdr[3..35];
+        let psid = hdr[36..52];
+        let flg = hdr[53..55];
+        if http_is_lower_hex(tid) && http_is_lower_hex(psid) &&
+           ((flg[0] >= '0' && flg[0] <= '9') || (flg[0] >= 'a' && flg[0] <= 'f')) &&
+           ((flg[1] >= '0' && flg[1] <= '9') || (flg[1] >= 'a' && flg[1] <= 'f')) {
+            let f_lo = if flg[1] >= 'a' { (flg[1] - 'a' + 10) as i64 } else { (flg[1] - '0') as i64 };
+            ctx_out = TraceContext {
+                trace_id: kboot_ddd::clip(tid, 32),
+                span_id: kboot_ddd::clip(child_span[..], 16),
+                parent_span_id: kboot_ddd::clip(psid, 16),
+                sampled: (f_lo & 1) != 0,
+            };
+            return true;
+        }
+    }
+    var fresh_tid: u8[>..] = [];
+    http_random_hex(16, fresh_tid);
+    ctx_out = TraceContext {
+        trace_id: kboot_ddd::clip(fresh_tid[..], 32),
+        span_id: kboot_ddd::clip(child_span[..], 16),
+        parent_span_id: "",
+        sampled: true,
+    };
+    return false;
+}
+
+fn resp_set_traceparent(resp: Response&, ctx: const TraceContext&) {
+    var val: u8[>..] = [];
+    traceparent_format(ctx, val);
+    let _ = resp.header("traceparent", val[..]);
+}
+
+fn req_extract_project_scope(req: const Request&, scope_out: kboot_ddd::ProjectScope&) -> kboot_ddd::DomainError {
+    let org = trim(header(req, "X-Kense-Org"));
+    let proj = trim(header(req, "X-Kense-Project"));
+    let actor = trim(header(req, "X-Kense-Actor"));
+    let epoch_s = trim(header(req, "X-Kense-Policy-Epoch"));
+    let hdr_rid = trim(header(req, "X-Request-Id"));
+    let idem = trim(header(req, "Idempotency-Key"));
+
+    var epoch: i64 = 0;
+    if epoch_s.len > 0 {
+        let parsed, ok = parse_int(epoch_s, 10);
+        if !ok || parsed < 0 {
+            return kboot_ddd::err_validation("X-Kense-Policy-Epoch", "policy epoch must be a non-negative integer");
+        }
+        epoch = parsed;
+    }
+
+    var rid_buf: u8[>..] = [];
+    if hdr_rid.len > 0 {
+        rid_buf.append(hdr_rid);
+    } else {
+        let eid = kboot_ddd::entity_id_new("req");
+        rid_buf.append(eid.raw[..]);
+    }
+
+    let s = kboot_ddd::project_scope_new(org, proj, actor, epoch, rid_buf[..], idem);
+    let ve = kboot_ddd::project_scope_validate(s);
+    if kboot_ddd::is_err(ve) { return ve; }
+    scope_out = s;
+    return kboot_ddd::ok_err();
+}
+
+fn resp_set_project_headers(resp: Response&, scope: const kboot_ddd::ProjectScope&) {
+    let _ = resp.header("X-Kense-Org", scope.org_id[..]);
+    let _ = resp.header("X-Kense-Project", scope.project_id[..]);
+    var ep: u8[>..] = [];
+    format(ep, scope.policy_epoch);
+    let _ = resp.header("X-Kense-Policy-Epoch", ep[..]);
+    if scope.request_id.len > 0 {
+        let _ = resp.header("X-Request-Id", scope.request_id[..]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lock-Free, `using`-Disposable Async ThrottleLimiter & MetricsHandle
+// Safe to share by value across concurrent `task_scope()` spawned connections!
+// ---------------------------------------------------------------------------
+
+// 64 hash buckets x 24 bytes (key_hash, win_start_ms, count) = 1536 bytes
+struct ThrottleLimiter {
+    ptr: u64 = 0,
+}
+
+fn throttle_limiter_new() -> ThrottleLimiter {
+    let p = ffi::alloc(1536);
+    if p != 0 {
+        for i in 192 { ffi::atomic_store_i64(p + ((i * 8) as u64), 0); }
+    }
+    return ThrottleLimiter { ptr: p };
+}
+
+fn dispose(rl: ThrottleLimiter&) {
+    if rl.ptr != 0 {
+        ffi::free(rl.ptr);
+        rl.ptr = 0;
+    }
+}
+
+fn throttle_allow(rl: ThrottleLimiter, key: const u8[:], max_req: i64, window_ms: i64, now_ms: i64) -> i64, bool {
+    if rl.ptr == 0 || max_req <= 0 || window_ms <= 0 { return max_req, true; }
+    let h = (hash(key) as i64) | 1;
+    let slot = (((h as u64) % 64) * 24);
+    let base = rl.ptr + slot;
+    let cur_h = ffi::atomic_load_i64(base);
+    let win_s = ffi::atomic_load_i64(base + 8);
+    if cur_h != h || now_ms - win_s >= window_ms {
+        ffi::atomic_store_i64(base, h);
+        ffi::atomic_store_i64(base + 8, now_ms);
+        ffi::atomic_store_i64(base + 16, 1);
+        return max_req - 1, true;
+    }
+    let prev = ffi::atomic_add_i64(base + 16, 1);
+    let count = prev + 1;
+    if count > max_req {
+        return 0, false;
+    }
+    return max_req - count, true;
+}
+
+// 4 atomic i64s (32 bytes): 0=requests_total, 8=rate_limited_total, 16=duration_us_sum, 24=duration_us_count
+struct MetricsHandle {
+    ptr: u64 = 0,
+}
+
+fn metrics_handle_new() -> MetricsHandle {
+    let p = ffi::alloc(32);
+    if p != 0 {
+        for i in 4 { ffi::atomic_store_i64(p + ((i * 8) as u64), 0); }
+    }
+    return MetricsHandle { ptr: p };
+}
+
+fn dispose(m: MetricsHandle&) {
+    if m.ptr != 0 {
+        ffi::free(m.ptr);
+        m.ptr = 0;
+    }
+}
+
+fn metrics_handle_inc_req(m: MetricsHandle) {
+    if m.ptr != 0 { let _ = ffi::atomic_add_i64(m.ptr, 1); }
+}
+
+fn metrics_handle_inc_rate_limited(m: MetricsHandle) {
+    if m.ptr != 0 { let _ = ffi::atomic_add_i64(m.ptr + 8, 1); }
+}
+
+fn metrics_handle_observe_us(m: MetricsHandle, us: i64) {
+    if m.ptr != 0 {
+        let _ = ffi::atomic_add_i64(m.ptr + 16, us);
+        let _ = ffi::atomic_add_i64(m.ptr + 24, 1);
+    }
+}
+
+fn metrics_handle_prometheus(m: MetricsHandle, out: u8[>..]&) {
+    let reqs = if m.ptr != 0 { ffi::atomic_load_i64(m.ptr) } else { 0 };
+    let rls = if m.ptr != 0 { ffi::atomic_load_i64(m.ptr + 8) } else { 0 };
+    let dsum = if m.ptr != 0 { ffi::atomic_load_i64(m.ptr + 16) } else { 0 };
+    let dcnt = if m.ptr != 0 { ffi::atomic_load_i64(m.ptr + 24) } else { 0 };
+    format(out, "kboot_http_requests_total ", reqs, "\n");
+    format(out, "kboot_http_rate_limited_total ", rls, "\n");
+    format(out, "kboot_http_duration_us_sum ", dsum, "\n");
+    format(out, "kboot_http_duration_us_count ", dcnt, "\n");
+}
+
+fn async_match_route(method: const u8[:], pattern: const u8[:], req: Request&) -> bool {
+    let rm = req.method[..req.method_len];
+    if method != "*" && rm != method && !(method == "GET" && rm == "HEAD") && !eq_fold(method, rm) {
+        return false;
+    }
+    req.param_count = 0;
+    req.param_buf_len = 0;
+    req.param0_len = 0;
     let act = req.path[..req.path_len];
     if pattern == act { return true; }
-    // Segment matcher supporting `:param` / `{param}` (captures first param into `req.param0`)
+    // Segment matcher supporting `:param`, `{param}`, `*wildcard`, and `{param...}`
     var pi: i64 = 0; var ai: i64 = 0;
     while pi < pattern.len && ai < act.len {
         let p_sl = find(pattern[pi..], "/");
@@ -5230,9 +5781,20 @@ fn async_match_route(method: const u8[:], pattern: const u8[:], req: AsyncReques
         let ae = if a_sl < 0 { act.len } else { ai + a_sl };
         let pseg = pattern[pi..pe];
         let aseg = act[ai..ae];
-        if pseg.len > 0 && (pseg[0] == ':' || (pseg[0] == '{' && pseg[pseg.len - 1] == '}')) {
+        if pseg.len > 1 && pseg[0] == '*' {
+            req_push_param(req, pseg[1..], act[ai..]);
+            return true;
+        }
+        if pseg.len > 5 && pseg[0] == '{' && ends_with(pseg, "...}") {
+            req_push_param(req, pseg[1..pseg.len - 4], act[ai..]);
+            return true;
+        }
+        if pseg.len > 1 && pseg[0] == ':' {
             if aseg.len == 0 { return false; }
-            async_copy_fixed(req.param0[..], req.param0_len, aseg);
+            req_push_param(req, pseg[1..], aseg);
+        } else if pseg.len > 2 && pseg[0] == '{' && pseg[pseg.len - 1] == '}' {
+            if aseg.len == 0 { return false; }
+            req_push_param(req, pseg[1..pseg.len - 1], aseg);
         } else if pseg != aseg {
             return false;
         }
@@ -5243,32 +5805,314 @@ fn async_match_route(method: const u8[:], pattern: const u8[:], req: AsyncReques
     return pi == pattern.len && ai == act.len;
 }
 
-// Compile-time async route dispatcher for `namespace kboot_routes`.
-async fn dispatch_async_routes<AppCtx>(ctx: AppCtx&, req: AsyncRequest&, resp: AsyncResponse&) -> bool {
-    const for <N, F, M> in decorated<AsyncGet, namespace kboot_routes> {
-        if async_match_route("GET", M.path, req) { await F(ctx, req, resp); return true; }
+fn async_match_route_pass(method: const u8[:], pattern: const u8[:], pass: i32, req: Request&) -> bool {
+    if path_specificity(pattern) != pass { return false; }
+    return async_match_route(method, pattern, req);
+}
+
+fn async_check_throttle(rl: ThrottleLimiter, metrics: MetricsHandle, req: const Request&,
+                        resp: Response&, route_name: const u8[:], max_req: i64, window_ms: i64) -> bool {
+    if rl.ptr == 0 { return true; }
+    var k: u8[>..] = [];
+    let client = if req.remote_ip_len > 0 { req.remote_ip[..req.remote_ip_len] } else { "local" };
+    format(k, route_name, "|", client);
+    let rem, allowed = throttle_allow(rl, k[..], max_req, window_ms, kboot_ddd::now_ms());
+    var rem_s: u8[>..] = []; format(rem_s, rem);
+    let _ = resp.header("X-RateLimit-Remaining", rem_s[..]);
+    if !allowed {
+        metrics_handle_inc_rate_limited(metrics);
+        let retry_s = if window_ms >= 1000 { window_ms / 1000 } else { 1 };
+        var rs: u8[>..] = []; format(rs, retry_s);
+        let _ = resp.header("Retry-After", rs[..]);
+        async_resp_security_headers(resp);
+        let _ = resp.error(kboot_ddd::err_rate_limited("rate limit exceeded"));
+        return false;
     }
-    const for <N, F, M> in decorated<AsyncPost, namespace kboot_routes> {
-        if async_match_route("POST", M.path, req) { await F(ctx, req, resp); return true; }
+    return true;
+}
+
+fn async_finish_route(metrics: MetricsHandle, resp: Response&, t0_ns: i64) {
+    if !resp.streamed {
+        async_resp_security_headers(resp);
     }
-    const for <N, F, M> in decorated<AsyncPut, namespace kboot_routes> {
-        if async_match_route("PUT", M.path, req) { await F(ctx, req, resp); return true; }
+    let dt_us = (time_ns() - t0_ns) / 1000;
+    metrics_handle_observe_us(metrics, if dt_us > 0 { dt_us } else { 1 });
+}
+
+async fn run_async_auth_guard<Ctx>(ctx: const Ctx&, req: Request&, resp: Response&, min_role: const u8[:]) -> bool {
+    var has_guard = false;
+    const for <GN, GF, GM> in decorated<AuthGuard, namespace kboot_middleware> {
+        has_guard = true;
+        if !(await GF(ctx, req, resp, min_role)) { return false; }
     }
-    const for <N, F, M> in decorated<AsyncPatch, namespace kboot_routes> {
-        if async_match_route("PATCH", M.path, req) { await F(ctx, req, resp); return true; }
+    if !has_guard {
+        let _ = resp.error(kboot_ddd::err_unauthorized("authentication required; declare @AuthGuard in namespace kboot_middleware"));
+        return false;
     }
-    const for <N, F, M> in decorated<AsyncDelete, namespace kboot_routes> {
-        if async_match_route("DELETE", M.path, req) { await F(ctx, req, resp); return true; }
+    return true;
+}
+
+async fn invoke_named_middleware<Ctx>(ctx: const Ctx&, req: Request&, resp: Response&, mw_name: const u8[:]) -> bool {
+    const for <MN, MF, MM> in decorated<Middleware, namespace kboot_middleware> {
+        if MM.name == mw_name {
+            if !(await MF(ctx, req, resp)) { return false; }
+        }
     }
-    const for <N, F, M> in decorated<AsyncRoute, namespace kboot_routes> {
-        if async_match_route(M.method, M.path, req) { await F(ctx, req, resp); return true; }
+    return true;
+}
+
+// Primary Compile-Time Async-First Route Dispatcher across `namespace kboot_routes`.
+// Specificity: static -> parameterized -> wildcard.
+// Compiles @Throttle, @RequireRole, @RequireAuth (via @AuthGuard), @CacheControl,
+// @Deprecated, and @UseMiddleware (via @Middleware) ONLY onto decorated routes.
+async fn dispatch_routes_guarded<Ctx>(ctx: const Ctx&, rl: ThrottleLimiter, metrics: MetricsHandle,
+                                      req: Request&, resp: Response&) -> bool {
+    let t0_ns = time_ns();
+    metrics_handle_inc_req(metrics);
+
+    for pass in 3 {
+        let p_i32 = pass as! i32;
+        let rm = req.method[..req.method_len];
+        if rm == "GET" || rm == "HEAD" {
+            const for <Name, Handler, Meta> in decorated<Get, namespace kboot_routes> {
+                if async_match_route_pass("GET", Meta.path, p_i32, req) {
+                    const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
+                        const if TN == Name {
+                            if !async_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
+                        }
+                    }
+                    const for <RN, RF, RM> in decorated<RequireRole, namespace kboot_routes> {
+                        const if RN == Name {
+                            if !(await run_async_auth_guard(ctx, req, resp, RM.role)) { async_finish_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    const for <AN, AF, AM> in decorated<RequireAuth, namespace kboot_routes> {
+                        const if AN == Name {
+                            if !(await run_async_auth_guard(ctx, req, resp, "")) { async_finish_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    const for <CN, CF, CM> in decorated<CacheControl, namespace kboot_routes> {
+                        const if CN == Name { let _ = resp.header("Cache-Control", CM.value); }
+                    }
+                    const for <DN, DF, DM> in decorated<Deprecated, namespace kboot_routes> {
+                        const if DN == Name {
+                            let _ = resp.header("Deprecation", "true");
+                            let _ = resp.header("X-Deprecated-Reason", DM.reason);
+                        }
+                    }
+                    const for <WN, WF, WM> in decorated<UseMiddleware, namespace kboot_routes> {
+                        const if WN == Name {
+                            if !(await invoke_named_middleware(ctx, req, resp, WM.name)) { async_finish_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    await Handler(ctx, req, resp);
+                    async_finish_route(metrics, resp, t0_ns);
+                    return true;
+                }
+            }
+        } else if rm == "POST" {
+            const for <Name, Handler, Meta> in decorated<Post, namespace kboot_routes> {
+                if async_match_route_pass("POST", Meta.path, p_i32, req) {
+                    const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
+                        const if TN == Name {
+                            if !async_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
+                        }
+                    }
+                    const for <RN, RF, RM> in decorated<RequireRole, namespace kboot_routes> {
+                        const if RN == Name {
+                            if !(await run_async_auth_guard(ctx, req, resp, RM.role)) { async_finish_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    const for <AN, AF, AM> in decorated<RequireAuth, namespace kboot_routes> {
+                        const if AN == Name {
+                            if !(await run_async_auth_guard(ctx, req, resp, "")) { async_finish_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    const for <CN, CF, CM> in decorated<CacheControl, namespace kboot_routes> {
+                        const if CN == Name { let _ = resp.header("Cache-Control", CM.value); }
+                    }
+                    const for <DN, DF, DM> in decorated<Deprecated, namespace kboot_routes> {
+                        const if DN == Name {
+                            let _ = resp.header("Deprecation", "true");
+                            let _ = resp.header("X-Deprecated-Reason", DM.reason);
+                        }
+                    }
+                    const for <WN, WF, WM> in decorated<UseMiddleware, namespace kboot_routes> {
+                        const if WN == Name {
+                            if !(await invoke_named_middleware(ctx, req, resp, WM.name)) { async_finish_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    await Handler(ctx, req, resp);
+                    async_finish_route(metrics, resp, t0_ns);
+                    return true;
+                }
+            }
+        } else if rm == "PUT" {
+            const for <Name, Handler, Meta> in decorated<Put, namespace kboot_routes> {
+                if async_match_route_pass("PUT", Meta.path, p_i32, req) {
+                    const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
+                        const if TN == Name {
+                            if !async_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
+                        }
+                    }
+                    const for <RN, RF, RM> in decorated<RequireRole, namespace kboot_routes> {
+                        const if RN == Name {
+                            if !(await run_async_auth_guard(ctx, req, resp, RM.role)) { async_finish_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    const for <AN, AF, AM> in decorated<RequireAuth, namespace kboot_routes> {
+                        const if AN == Name {
+                            if !(await run_async_auth_guard(ctx, req, resp, "")) { async_finish_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    const for <CN, CF, CM> in decorated<CacheControl, namespace kboot_routes> {
+                        const if CN == Name { let _ = resp.header("Cache-Control", CM.value); }
+                    }
+                    const for <DN, DF, DM> in decorated<Deprecated, namespace kboot_routes> {
+                        const if DN == Name {
+                            let _ = resp.header("Deprecation", "true");
+                            let _ = resp.header("X-Deprecated-Reason", DM.reason);
+                        }
+                    }
+                    const for <WN, WF, WM> in decorated<UseMiddleware, namespace kboot_routes> {
+                        const if WN == Name {
+                            if !(await invoke_named_middleware(ctx, req, resp, WM.name)) { async_finish_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    await Handler(ctx, req, resp);
+                    async_finish_route(metrics, resp, t0_ns);
+                    return true;
+                }
+            }
+        } else if rm == "PATCH" {
+            const for <Name, Handler, Meta> in decorated<Patch, namespace kboot_routes> {
+                if async_match_route_pass("PATCH", Meta.path, p_i32, req) {
+                    const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
+                        const if TN == Name {
+                            if !async_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
+                        }
+                    }
+                    const for <RN, RF, RM> in decorated<RequireRole, namespace kboot_routes> {
+                        const if RN == Name {
+                            if !(await run_async_auth_guard(ctx, req, resp, RM.role)) { async_finish_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    const for <AN, AF, AM> in decorated<RequireAuth, namespace kboot_routes> {
+                        const if AN == Name {
+                            if !(await run_async_auth_guard(ctx, req, resp, "")) { async_finish_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    const for <CN, CF, CM> in decorated<CacheControl, namespace kboot_routes> {
+                        const if CN == Name { let _ = resp.header("Cache-Control", CM.value); }
+                    }
+                    const for <DN, DF, DM> in decorated<Deprecated, namespace kboot_routes> {
+                        const if DN == Name {
+                            let _ = resp.header("Deprecation", "true");
+                            let _ = resp.header("X-Deprecated-Reason", DM.reason);
+                        }
+                    }
+                    const for <WN, WF, WM> in decorated<UseMiddleware, namespace kboot_routes> {
+                        const if WN == Name {
+                            if !(await invoke_named_middleware(ctx, req, resp, WM.name)) { async_finish_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    await Handler(ctx, req, resp);
+                    async_finish_route(metrics, resp, t0_ns);
+                    return true;
+                }
+            }
+        } else if rm == "DELETE" {
+            const for <Name, Handler, Meta> in decorated<Delete, namespace kboot_routes> {
+                if async_match_route_pass("DELETE", Meta.path, p_i32, req) {
+                    const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
+                        const if TN == Name {
+                            if !async_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
+                        }
+                    }
+                    const for <RN, RF, RM> in decorated<RequireRole, namespace kboot_routes> {
+                        const if RN == Name {
+                            if !(await run_async_auth_guard(ctx, req, resp, RM.role)) { async_finish_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    const for <AN, AF, AM> in decorated<RequireAuth, namespace kboot_routes> {
+                        const if AN == Name {
+                            if !(await run_async_auth_guard(ctx, req, resp, "")) { async_finish_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    const for <CN, CF, CM> in decorated<CacheControl, namespace kboot_routes> {
+                        const if CN == Name { let _ = resp.header("Cache-Control", CM.value); }
+                    }
+                    const for <DN, DF, DM> in decorated<Deprecated, namespace kboot_routes> {
+                        const if DN == Name {
+                            let _ = resp.header("Deprecation", "true");
+                            let _ = resp.header("X-Deprecated-Reason", DM.reason);
+                        }
+                    }
+                    const for <WN, WF, WM> in decorated<UseMiddleware, namespace kboot_routes> {
+                        const if WN == Name {
+                            if !(await invoke_named_middleware(ctx, req, resp, WM.name)) { async_finish_route(metrics, resp, t0_ns); return true; }
+                        }
+                    }
+                    await Handler(ctx, req, resp);
+                    async_finish_route(metrics, resp, t0_ns);
+                    return true;
+                }
+            }
+        }
+
+        const for <Name, Handler, Meta> in decorated<Route, namespace kboot_routes> {
+            if async_match_route_pass(Meta.method, Meta.path, p_i32, req) {
+                const for <TN, TF, TM> in decorated<Throttle, namespace kboot_routes> {
+                    const if TN == Name {
+                        if !async_check_throttle(rl, metrics, req, resp, Name, TM.max_requests, TM.window_ms) { return true; }
+                    }
+                }
+                const for <RN, RF, RM> in decorated<RequireRole, namespace kboot_routes> {
+                    const if RN == Name {
+                        if !(await run_async_auth_guard(ctx, req, resp, RM.role)) { async_finish_route(metrics, resp, t0_ns); return true; }
+                    }
+                }
+                const for <AN, AF, AM> in decorated<RequireAuth, namespace kboot_routes> {
+                    const if AN == Name {
+                        if !(await run_async_auth_guard(ctx, req, resp, "")) { async_finish_route(metrics, resp, t0_ns); return true; }
+                    }
+                }
+                const for <CN, CF, CM> in decorated<CacheControl, namespace kboot_routes> {
+                    const if CN == Name { let _ = resp.header("Cache-Control", CM.value); }
+                }
+                const for <DN, DF, DM> in decorated<Deprecated, namespace kboot_routes> {
+                    const if DN == Name {
+                        let _ = resp.header("Deprecation", "true");
+                        let _ = resp.header("X-Deprecated-Reason", DM.reason);
+                    }
+                }
+                const for <WN, WF, WM> in decorated<UseMiddleware, namespace kboot_routes> {
+                    const if WN == Name {
+                        if !(await invoke_named_middleware(ctx, req, resp, WM.name)) { async_finish_route(metrics, resp, t0_ns); return true; }
+                    }
+                }
+                await Handler(ctx, req, resp);
+                async_finish_route(metrics, resp, t0_ns);
+                return true;
+            }
+        }
     }
     return false;
 }
 
-// Parse raw HTTP/1.1 bytes into fixed-layout AsyncRequest (shared by async HTTP & async TLS servers).
-fn http_parse_raw_into_async_req(raw: const u8[:], hdr_end: i64, req: AsyncRequest&, content_len_out: i64&) -> bool {
-    req = AsyncRequest { .. };
+async fn dispatch_routes<Ctx>(ctx: const Ctx&, req: Request&, resp: Response&) -> bool {
+    return await dispatch_routes_guarded(ctx, ThrottleLimiter { ptr: 0 }, MetricsHandle { ptr: 0 }, req, resp);
+}
+
+async fn dispatch_async_routes<Ctx>(ctx: const Ctx&, req: Request&, resp: Response&) -> bool {
+    return await dispatch_routes(ctx, req, resp);
+}
+
+// Parse raw HTTP/1.1 bytes into fixed-layout Request (shared by async HTTP & async TLS servers).
+fn http_parse_raw_into_async_req(raw: const u8[:], hdr_end: i64, req: Request&, content_len_out: i64&) -> bool {
+    dispose(req);
+    req = Request { .. };
+    async_copy_fixed(req.remote_ip[..], req.remote_ip_len, "127.0.0.1");
     content_len_out = 0;
     let head = raw[..hdr_end];
     let first_nl = find(head, "\r\n");
@@ -5287,6 +6131,8 @@ fn http_parse_raw_into_async_req(raw: const u8[:], hdr_end: i64, req: AsyncReque
         async_copy_fixed(req.path[..], req.path_len, target);
     }
     if first_nl >= 0 {
+        let hdr_block = head[first_nl + 2..];
+        async_copy_fixed(req.raw_hdrs[..], req.raw_hdrs_len, hdr_block);
         var pos = first_nl + 2;
         while pos < head.len {
             let nl = find(head[pos..], "\r\n");
@@ -5316,22 +6162,24 @@ fn http_parse_raw_into_async_req(raw: const u8[:], hdr_end: i64, req: AsyncReque
     return true;
 }
 
-fn http_serialize_async_response(resp: const AsyncResponse&, wire: u8[>..]&) {
+fn http_serialize_async_response(resp: const Response&, wire: u8[>..]&) {
     wire.clear();
     let no_body = (resp.status >= 100 && resp.status < 200) || resp.status == 204 || resp.status == 304;
+    var body_buf: u8[>..] = [];
+    let blen = if no_body { 0 } else { resp_body_copy(resp, body_buf) };
     format(wire, "HTTP/1.1 ", resp.status, " ", status_reason(resp.status), "\r\n");
     if resp.content_type_len > 0 && !no_body {
         format(wire, "Content-Type: ", resp.content_type[..resp.content_type_len], "\r\n");
     }
-    if !no_body { format(wire, "Content-Length: ", resp.body_len, "\r\n"); }
+    if !no_body { format(wire, "Content-Length: ", blen, "\r\n"); }
     wire.append("Connection: close\r\n");
     if resp.extra_headers_len > 0 { wire.append(resp.extra_headers[..resp.extra_headers_len]); }
     wire.append("\r\n");
-    if !no_body && resp.body_len > 0 { wire.append(resp.body[..resp.body_len]); }
+    if !no_body && blen > 0 { wire.append(body_buf[..]); }
 }
 
-// Cancellable non-blocking HTTP/1.1 request reader into AsyncRequest. Returns 1=ok, 0=EOF, -1=error/timeout.
-async fn read_request_async(sock: i64, timeout_ms: i32, req: AsyncRequest&) -> i32 {
+// Cancellable non-blocking HTTP/1.1 request reader into Request. Returns 1=ok, 0=EOF, -1=error/timeout.
+async fn read_request_async(sock: i64, timeout_ms: i32, req: Request&) -> i32 {
     var raw: u8[>..] = [];
     var hdr_end: i64 = -1;
     loop {
@@ -5343,21 +6191,22 @@ async fn read_request_async(sock: i64, timeout_ms: i32, req: AsyncRequest&) -> i
     }
     var cl: i64 = 0;
     if !http_parse_raw_into_async_req(raw[..], hdr_end, req, cl) { return -1; }
+    req.sock = sock;
     let body_start = hdr_end + 4;
-    if cl > 0 && cl <= 4096 {
+    if cl > 0 && cl <= 4194304 {
         while raw.len - body_start < cl {
             let n = await net::read_async(sock, raw, 8192, timeout_ms);
             if n <= 0 { break; }
         }
         let avail = raw.len - body_start;
         let take = if avail > cl { cl } else { avail };
-        if take > 0 { async_copy_fixed(req.body[..], req.body_len, raw[body_start..body_start + take]); }
+        if take > 0 { req_set_body(req, raw[body_start..body_start + take]); }
     }
     return 1;
 }
 
-// Cancellable non-blocking HTTP/1.1 response writer for AsyncResponse.
-async fn write_response_async(sock: i64, resp: const AsyncResponse&, timeout_ms: i32 = 5000) -> bool {
+// Cancellable non-blocking HTTP/1.1 response writer for Response.
+async fn write_response_async(sock: i64, resp: const Response&, timeout_ms: i32 = 5000) -> bool {
     var wire: u8[>..] = [];
     http_serialize_async_response(resp, wire);
     let w = await net::write_async(sock, wire[..], timeout_ms);
@@ -5365,14 +6214,14 @@ async fn write_response_async(sock: i64, resp: const AsyncResponse&, timeout_ms:
 }
 
 // Non-blocking async HTTP/1.1 single-connection server for `async fn` route handlers (compile-time async dispatch).
-async fn serve_async_routes_once<AppCtx>(ctx: AppCtx&, peer_fd: i64, timeout_ms: i32 = 5000) -> bool {
+async fn serve_async_routes_once<Ctx>(ctx: const Ctx&, peer_fd: i64, timeout_ms: i32 = 5000) -> bool {
     using var peer = tcp_socket_wrap(peer_fd);
     if !tcp_socket_valid(peer) { return false; }
-    var req = AsyncRequest { .. };
+    using var req = Request { .. };
     if (await read_request_async(peer.fd, timeout_ms, req)) != 1 { return false; }
-    var resp = AsyncResponse { .. };
-    if !(await dispatch_async_routes(ctx, req, resp)) {
-        async_resp_json(resp, 404, "{\"error\":\"not_found\"}");
+    using var resp = Response { .. };
+    if !(await dispatch_routes(ctx, req, resp)) {
+        let _ = resp.json(404, "{\"error\":\"not_found\"}");
     }
     return await write_response_async(peer.fd, resp, timeout_ms);
 }
