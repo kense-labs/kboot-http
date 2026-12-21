@@ -931,5 +931,39 @@ fn main() {
         assert(kboot_http::read_request_async_ka(-1, 50, carry, r2, ka2).join() == 1);
         assert(!ka2 && r2.path[..r2.path_len] == "/v1/b" && carry.len == 0);
     }
+
+    // Pure-K RFC 1952 Gzip response compression + Accept-Encoding negotiation + zip-bomb cap
+    {
+        using var grq = kboot_http::make_request("GET", "/v1/items");
+        kboot_http::req_set_header(grq, "Accept-Encoding", "br, gzip");
+        assert(kboot_http::req_accepts_gzip(grq));
+        using var grq_no = kboot_http::make_request("GET", "/v1/items");
+        kboot_http::req_set_header(grq_no, "Accept-Encoding", "gzip;q=0");
+        assert(!kboot_http::req_accepts_gzip(grq_no));
+
+        var big_json: u8[>..] = [];
+        big_json.append("{\"items\":[");
+        for i in 0..40 {
+            if i > 0 { big_json.push(','); }
+            big_json.append("{\"id\":\"ord_123456\",\"status\":\"created\",\"currency\":\"USD\"}");
+        }
+        big_json.append("]}");
+        using var grs = kboot_http::Response { .. };
+        let _ = grs.json(200, big_json[..]);
+        assert(kboot_http::resp_compress_gzip(grq, grs, 256, 6));
+        var wire_gz: u8[>..] = [];
+        kboot_http::http_serialize_async_response_opts(grs, true, false, wire_gz);
+        assert(find(wire_gz[..], "Content-Encoding: gzip\r\n") >= 0);
+        assert(find(wire_gz[..], "Vary: Accept-Encoding\r\n") >= 0);
+        var comp_body: u8[>..] = [];
+        let clen = kboot_http::resp_body_copy(grs, comp_body);
+        assert(clen > 0 && clen < big_json.len / 4);
+        // Round-trip decompress verifies exact original JSON; tiny cap rejects zip-bomb!
+        var inflated: u8[>..] = [];
+        assert(kboot_http::gzip_decompress_safe(comp_body[..], 65536, inflated) == big_json.len);
+        assert(inflated[..] == big_json[..]);
+        var bomb_out: u8[>..] = [];
+        assert(kboot_http::gzip_decompress_safe(comp_body[..], 64, bomb_out) < 0);
+    }
     print("kboot_http tests passed");
 }

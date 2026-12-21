@@ -13,7 +13,7 @@ import tls;
 import kboot_ddd;
 import kboot_config;
 import kboot_validation;
-
+import compress.gzip;
 // ---------------------------------------------------------------------------
 // Compile-Time Route, Policy, Throttle, Caching & OpenAPI Decorators (v0.4.0)
 // ---------------------------------------------------------------------------
@@ -6813,4 +6813,64 @@ async fn write_response_async_ka(sock: i64, resp: const Response&, keep_alive: b
     http_serialize_async_response_opts(resp, keep_alive, suppress_body, wire);
     let w = await net::write_async(sock, wire[..], timeout_ms);
     return w == wire.len;
+}
+
+// ---------------------------------------------------------------------------
+// Pure-K RFC 1952 Gzip Response Compression & Zip-Bomb-Capped Decompression
+// ---------------------------------------------------------------------------
+
+fn req_accepts_gzip(req: const Request&) -> bool {
+    let ae = req.header("Accept-Encoding");
+    if ae.len == 0 { return false; }
+    if find_fold(ae, "gzip") < 0 { return false; }
+    if find_fold(ae, "gzip;q=0") >= 0 || find_fold(ae, "gzip; q=0") >= 0 {
+        // Allow q=0.x (non-zero) while rejecting exact q=0 / q=0.0
+        if find_fold(ae, "gzip;q=0.1") < 0 && find_fold(ae, "gzip;q=0.2") < 0 &&
+           find_fold(ae, "gzip;q=0.3") < 0 && find_fold(ae, "gzip;q=0.4") < 0 &&
+           find_fold(ae, "gzip;q=0.5") < 0 && find_fold(ae, "gzip;q=0.6") < 0 &&
+           find_fold(ae, "gzip;q=0.7") < 0 && find_fold(ae, "gzip;q=0.8") < 0 &&
+           find_fold(ae, "gzip;q=0.9") < 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn is_compressible_content_type(ct: const u8[:]) -> bool {
+    return find_fold(ct, "application/json") >= 0 ||
+           find_fold(ct, "text/") >= 0 ||
+           find_fold(ct, "application/javascript") >= 0 ||
+           find_fold(ct, "application/xml") >= 0 ||
+           find_fold(ct, "image/svg+xml") >= 0;
+}
+
+// Compress an HTTP response body with RFC 1952 gzip when the client accepts gzip,
+// content-type is compressible, body >= `min_bytes`, and compressed output is strictly smaller.
+fn resp_compress_gzip(req: const Request&, resp: Response&, min_bytes: i64 = 512, level: i32 = 6) -> bool {
+    if !req_accepts_gzip(req) { return false; }
+    if (resp.status >= 100 && resp.status < 200) || resp.status == 204 || resp.status == 304 { return false; }
+    if resp.content_type_len == 0 || !is_compressible_content_type(resp.content_type[..resp.content_type_len]) {
+        return false;
+    }
+    if resp.extra_headers_len > 0 && find_fold(resp.extra_headers[..resp.extra_headers_len], "Content-Encoding:") >= 0 {
+        return false;
+    }
+    var plain: u8[>..] = [];
+    let plen = resp_body_copy(resp, plain);
+    let eff_min = if min_bytes > 0 { min_bytes } else { 512 };
+    if plen < eff_min { return false; }
+    var gz: u8[>..] = [];
+    if !gzip::compress(plain[..], level, gz) || gz.len == 0 || gz.len >= plen {
+        return false;
+    }
+    resp_set_body(resp, gz[..]);
+    async_resp_append_header(resp, "Content-Encoding: gzip");
+    async_resp_append_header(resp, "Vary: Accept-Encoding");
+    return true;
+}
+
+// Zip-bomb-capped RFC 1952 gzip decompression (hard ceiling 16 MiB).
+fn gzip_decompress_safe(src: const u8[:], max_output: i64, out: u8[>..]&) -> i64 {
+    let cap = if max_output <= 0 { 1048576 } else if max_output > 16777216 { 16777216 } else { max_output };
+    return gzip::decompress(src, cap, out);
 }
