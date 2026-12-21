@@ -896,5 +896,40 @@ fn main() {
         assert(find(wire_tp[..], "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-") >= 0);
         assert(find(wire_tp[..], "X-Trace-Id: 4bf92f3577b34da6a3ce929d0e0e4736") >= 0);
     }
+
+    // Async HTTP/1.1 Keep-Alive parsing, HEAD body suppression & pipelined multi-request carry buffer
+    {
+        var req_ka = kboot_http::Request { .. };
+        var cl_ka: i64 = 0;
+        var ka_flag = false;
+        let raw_ka = "GET /v1/ping HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        assert(kboot_http::http_parse_raw_into_async_req_ka(raw_ka, raw_ka.len - 4, req_ka, cl_ka, ka_flag));
+        assert(ka_flag);
+        let raw_cl = "GET /v1/ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        assert(kboot_http::http_parse_raw_into_async_req_ka(raw_cl, raw_cl.len - 4, req_ka, cl_ka, ka_flag));
+        assert(!ka_flag);
+
+        using var resp_ka = kboot_http::Response { .. };
+        let _ = resp_ka.json(200, "{\"ok\":true}");
+        var w_ka: u8[>..] = [];
+        kboot_http::http_serialize_async_response_opts(resp_ka, true, false, w_ka);
+        assert(find(w_ka[..], "Connection: keep-alive\r\n") >= 0 && find(w_ka[..], "{\"ok\":true}") >= 0);
+        var w_head: u8[>..] = [];
+        kboot_http::http_serialize_async_response_opts(resp_ka, true, true, w_head);
+        assert(find(w_head[..], "Content-Length: 11\r\n") >= 0 && find(w_head[..], "{\"ok\":true}") < 0);
+
+        // Pre-loaded pipelined buffer (2 requests in carry) -> read_request_async_ka decodes both cleanly!
+        var carry: u8[>..] = [];
+        carry.append("POST /v1/a HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi");
+        carry.append("GET /v1/b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        using var r1 = kboot_http::Request { .. };
+        var ka1 = false;
+        assert(kboot_http::read_request_async_ka(-1, 50, carry, r1, ka1).join() == 1);
+        assert(ka1 && r1.path[..r1.path_len] == "/v1/a" && r1.body[..r1.body_len] == "hi");
+        using var r2 = kboot_http::Request { .. };
+        var ka2 = true;
+        assert(kboot_http::read_request_async_ka(-1, 50, carry, r2, ka2).join() == 1);
+        assert(!ka2 && r2.path[..r2.path_len] == "/v1/b" && carry.len == 0);
+    }
     print("kboot_http tests passed");
 }

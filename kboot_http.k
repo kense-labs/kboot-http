@@ -6707,3 +6707,110 @@ fn async_resp_security_headers(resp: AsyncResponse&) {
     async_resp_append_header(resp, "X-Content-Type-Options: nosniff");
     async_resp_append_header(resp, "X-Frame-Options: DENY");
 }
+
+// ---------------------------------------------------------------------------
+// Async-First HTTP/1.1 Keep-Alive Reuse, Pipelined Carry Buffer & HEAD Support
+// Formally verified with `kboot::serve_peer_task` in specs/tla/AsyncKeepAliveDrain.tla
+// ---------------------------------------------------------------------------
+
+fn http_parse_raw_into_async_req_ka(raw: const u8[:], hdr_end: i64, req: Request&,
+                                    content_len_out: i64&, keep_alive_out: bool&) -> bool {
+    keep_alive_out = false;
+    if !http_parse_raw_into_async_req(raw, hdr_end, req, content_len_out) { return false; }
+    let head = raw[..hdr_end];
+    let first_nl = find(head, "\r\n");
+    let req_line = if first_nl < 0 { head } else { head[..first_nl] };
+    let is_http11 = find(req_line, "HTTP/1.1") >= 0;
+    var conn_close = false;
+    var conn_ka = false;
+    if first_nl >= 0 {
+        var pos = first_nl + 2;
+        while pos < head.len {
+            let nl = find(head[pos..], "\r\n");
+            let end = if nl < 0 { head.len } else { pos + nl };
+            let line = head[pos..end];
+            let col = find(line, ":");
+            if col > 0 {
+                let hk = trim(line[..col]);
+                if eq_fold(hk, "Connection") {
+                    let hv = trim(line[col + 1..]);
+                    if find_fold(hv, "close") >= 0 { conn_close = true; }
+                    if find_fold(hv, "keep-alive") >= 0 { conn_ka = true; }
+                }
+            }
+            if nl < 0 { break; }
+            pos = end + 2;
+        }
+    }
+    keep_alive_out = if conn_close { false } else if is_http11 { true } else { conn_ka };
+    return true;
+}
+
+fn http_serialize_async_response_opts(resp: const Response&, keep_alive: bool,
+                                      suppress_body: bool, wire: u8[>..]&) {
+    wire.clear();
+    let status_no_body = (resp.status >= 100 && resp.status < 200) || resp.status == 204 || resp.status == 304;
+    var body_buf: u8[>..] = [];
+    let blen = if status_no_body { 0 } else { resp_body_copy(resp, body_buf) };
+    format(wire, "HTTP/1.1 ", resp.status, " ", status_reason(resp.status), "\r\n");
+    if resp.content_type_len > 0 && !status_no_body {
+        format(wire, "Content-Type: ", resp.content_type[..resp.content_type_len], "\r\n");
+    }
+    if !status_no_body { format(wire, "Content-Length: ", blen, "\r\n"); }
+    wire.append(if keep_alive { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" });
+    if resp.extra_headers_len > 0 { wire.append(resp.extra_headers[..resp.extra_headers_len]); }
+    wire.append("\r\n");
+    if !status_no_body && !suppress_body && blen > 0 { wire.append(body_buf[..]); }
+}
+
+// Non-blocking cancellable HTTP/1.1 Keep-Alive request reader preserving pipelined bytes in `carry`.
+// Returns 1=request parsed, 0=clean EOF before next request, -1=malformed/timeout/body too large.
+async fn read_request_async_ka(sock: i64, timeout_ms: i32, carry: u8[>..]&,
+                               req: Request&, keep_alive_out: bool&) -> i32 {
+    keep_alive_out = false;
+    var hdr_end: i64 = -1;
+    loop {
+        let rel = find(carry[..], "\r\n\r\n");
+        if rel >= 0 { hdr_end = rel; break; }
+        if carry.len > 65536 { carry.clear(); return -1; }
+        let n = await net::read_async(sock, carry, 8192, timeout_ms);
+        if n <= 0 { return if carry.len == 0 && n == 0 { 0 } else { -1 }; }
+    }
+    var cl: i64 = 0;
+    if !http_parse_raw_into_async_req_ka(carry[..], hdr_end, req, cl, keep_alive_out) {
+        carry.clear();
+        return -1;
+    }
+    if cl < 0 || cl > 4194304 {
+        carry.clear();
+        return -1;
+    }
+    req.sock = sock;
+    let body_start = hdr_end + 4;
+    let total_need = body_start + cl;
+    while carry.len < total_need {
+        let n = await net::read_async(sock, carry, 8192, timeout_ms);
+        if n <= 0 { carry.clear(); return -1; }
+    }
+    if cl > 0 {
+        req_set_body(req, carry[body_start..total_need]);
+    }
+    if carry.len > total_need {
+        var rem: u8[>..] = [];
+        rem.append(carry[total_need..]);
+        carry.clear();
+        carry.append(rem[..]);
+    } else {
+        carry.clear();
+    }
+    return 1;
+}
+
+// Non-blocking cancellable HTTP/1.1 Keep-Alive response writer with optional HEAD body suppression.
+async fn write_response_async_ka(sock: i64, resp: const Response&, keep_alive: bool,
+                                 suppress_body: bool = false, timeout_ms: i32 = 5000) -> bool {
+    var wire: u8[>..] = [];
+    http_serialize_async_response_opts(resp, keep_alive, suppress_body, wire);
+    let w = await net::write_async(sock, wire[..], timeout_ms);
+    return w == wire.len;
+}
