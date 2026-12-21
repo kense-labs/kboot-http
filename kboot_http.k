@@ -1527,8 +1527,9 @@ fn rt_match(rt: u64, req: RequestSync&) -> i32 {
     return rid;
 }
 
-fn has_ctl_header_char(s: const u8[:]) -> bool {
-    for c in s {
+checkfree fn has_ctl_header_char(s: const u8[:]) -> bool {
+    for i in 0..s.len {
+        let c = s[i];
         if c == '\r' || c == '\n' || c == 0 { return true; }
     }
     return false;
@@ -1540,8 +1541,9 @@ fn strip_ctl_header_chars(s: const u8[:], out: u8[>..]&) {
     }
 }
 
-fn has_ctl_header_val_char(s: const u8[:]) -> bool {
-    for c in s {
+checkfree fn has_ctl_header_val_char(s: const u8[:]) -> bool {
+    for i in 0..s.len {
+        let c = s[i];
         if (c < 32 && c != '\t') || c == 127 { return true; }
     }
     return false;
@@ -3664,10 +3666,18 @@ fn invoke_named_middleware_sync<Ctx>(ctx: Ctx&, req: RequestSync&, resp: Respons
 }
 
 // Route specificity: 0 = exact static path, 1 = parameterized (:x / {x}), 2 = wildcard (*x / {x...}).
-fn path_specificity(pattern: const u8[:]) -> i32 {
-    if find(pattern, "*") >= 0 || find(pattern, "...}") >= 0 { return 2; }
-    if find(pattern, ":") >= 0 || find(pattern, "{") >= 0 { return 1; }
-    return 0;
+checkfree fn path_specificity(pattern: const u8[:]) -> i32 {
+    var has_param = false;
+    let n = pattern.len;
+    for i in 0..n {
+        let c = pattern[i];
+        if c == '*' { return 2; }
+        if c == '.' && i + 3 < n && pattern[i + 1] == '.' && pattern[i + 2] == '.' && pattern[i + 3] == '}' {
+            return 2;
+        }
+        if c == ':' || c == '{' { has_param = true; }
+    }
+    return if has_param { 1 } else { 0 };
 }
 
 fn route_throttle_key(req: const RequestSync&, route_name: const u8[:], out: u8[>..]&) {
