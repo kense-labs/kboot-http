@@ -7036,3 +7036,107 @@ fn dispose(s: AsyncChunkedStream&) {
     }
     s.sock = -1;
 }
+
+// ---------------------------------------------------------------------------
+// RFC 9457 `application/problem+json` Standard Error Responses &
+// HTTP `Accept` Content Negotiation
+// ---------------------------------------------------------------------------
+
+fn problem_json_escape(out: u8[>..]&, s: const u8[:]) {
+    let hex = "0123456789abcdef";
+    for i in s.len {
+        let c = s[i];
+        if c == '"' { out.append("\\\""); }
+        else if c == '\\' { out.append("\\\\"); }
+        else if c == '\n' { out.append("\\n"); }
+        else if c == '\r' { out.append("\\r"); }
+        else if c == '\t' { out.append("\\t"); }
+        else if c < 32 {
+            out.append("\\u00");
+            out.push(hex[(c >> 4) & 15]);
+            out.push(hex[c & 15]);
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+// Emit an RFC 9457 `application/problem+json` response with `type`, `title`, `status`, `detail`,
+// optional `instance` URI, optional `trace_id`, and optional raw JSON `extensions_json` fields.
+fn resp_problem(resp: Response&, status: i32, problem_type: const u8[:], title: const u8[:],
+                detail: const u8[:], instance: const u8[:] = "", trace_id: const u8[:] = "",
+                extensions_json: const u8[:] = "") -> Response& {
+    let eff_type = if problem_type.len > 0 { problem_type } else { "about:blank" };
+    let eff_title = if title.len > 0 { title } else { status_reason(status) };
+    var body: u8[>..] = [];
+    body.append("{\"type\":\"");
+    problem_json_escape(body, eff_type);
+    body.append("\",\"title\":\"");
+    problem_json_escape(body, eff_title);
+    format(body, "\",\"status\":", status, ",\"detail\":\"");
+    problem_json_escape(body, detail);
+    body.push('"');
+    if instance.len > 0 {
+        body.append(",\"instance\":\"");
+        problem_json_escape(body, instance);
+        body.push('"');
+    }
+    if trace_id.len > 0 {
+        body.append(",\"trace_id\":\"");
+        problem_json_escape(body, trace_id);
+        body.push('"');
+    }
+    if extensions_json.len > 0 {
+        body.push(',');
+        body.append(extensions_json);
+    }
+    body.push('}');
+    resp.status = status;
+    async_copy_fixed(resp.content_type[..], resp.content_type_len, "application/problem+json; charset=utf-8");
+    resp_set_body(resp, body[..]);
+    return resp;
+}
+
+// Map a `kboot_ddd::DomainError` directly into an RFC 9457 `application/problem+json` response.
+fn resp_problem_domain_error(resp: Response&, req: const Request&, err: const kboot_ddd::DomainError&) -> Response& {
+    let st = err.http_status();
+    var ptype: u8[>..] = [];
+    format(ptype, "urn:kboot:error:", err.code[..]);
+    let inst = if req.path_len > 0 { req.path[..req.path_len] } else { "" };
+    let tid = req.header("X-Trace-Id");
+    return resp_problem(resp, st, ptype[..], status_reason(st), err.message[..], inst, tid);
+}
+
+// Check if `Accept` header accepts `media_type` (e.g. "application/json", "text/html", "text/event-stream").
+// Respects explicit `;q=0` opt-out and wildcard `*/*` fallback.
+fn req_accepts_media(req: const Request&, media_type: const u8[:]) -> bool {
+    if media_type.len == 0 { return false; }
+    let acc = req.header("Accept");
+    if acc.len == 0 { return true; }
+    let pos = find_fold(acc, media_type);
+    if pos >= 0 {
+        let after = acc[pos + media_type.len..];
+        if starts_with(after, ";q=0") || starts_with(after, "; q=0") {
+            if !starts_with(after, ";q=0.1") && !starts_with(after, ";q=0.2") &&
+               !starts_with(after, ";q=0.3") && !starts_with(after, ";q=0.4") &&
+               !starts_with(after, ";q=0.5") && !starts_with(after, ";q=0.6") &&
+               !starts_with(after, ";q=0.7") && !starts_with(after, ";q=0.8") &&
+               !starts_with(after, ";q=0.9") {
+                return false;
+            }
+        }
+        return true;
+    }
+    return find_fold(acc, "*/*") >= 0;
+}
+
+// Returns true when the client prefers JSON over HTML (API clients, fetch/XHR, default `*/*`).
+fn req_prefers_json(req: const Request&) -> bool {
+    let acc = req.header("Accept");
+    if acc.len == 0 { return true; }
+    let jpos = find_fold(acc, "application/json");
+    let hpos = find_fold(acc, "text/html");
+    if jpos >= 0 && (hpos < 0 || jpos < hpos) { return req_accepts_media(req, "application/json"); }
+    if hpos >= 0 { return false; }
+    return req_accepts_media(req, "application/json");
+}

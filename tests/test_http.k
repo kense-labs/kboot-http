@@ -1033,5 +1033,32 @@ fn main() {
             assert(decoded[..] == "{\"seq\":1}\n{\"seq\":2}\n");
         }
     }
+
+    // RFC 9457 application/problem+json & HTTP Accept content negotiation
+    {
+        using var prq = kboot_http::make_request("POST", "/v1/orders");
+        kboot_http::req_set_header(prq, "Accept", "application/json, text/html;q=0.8");
+        assert(kboot_http::req_accepts_media(prq, "application/json"));
+        assert(kboot_http::req_prefers_json(prq));
+        using var hrq = kboot_http::make_request("GET", "/orders");
+        kboot_http::req_set_header(hrq, "Accept", "text/html, application/json;q=0.5");
+        assert(!kboot_http::req_prefers_json(hrq));
+        using var no_json = kboot_http::make_request("GET", "/orders");
+        kboot_http::req_set_header(no_json, "Accept", "application/json;q=0, text/plain");
+        assert(!kboot_http::req_accepts_media(no_json, "application/json"));
+        assert(kboot_http::req_accepts_media(no_json, "text/plain"));
+
+        using var prs = kboot_http::Response { .. };
+        let derr = kboot_ddd::err_conflict("order_exists", "Order \"ord_1\" already exists");
+        let _ = kboot_http::resp_problem_domain_error(prs, prq, derr);
+        assert(prs.status == 409);
+        assert(prs.content_type[..prs.content_type_len] == "application/problem+json; charset=utf-8");
+        var pbody: u8[>..] = [];
+        let _ = kboot_http::resp_body_copy(prs, pbody);
+        assert(find(pbody[..], "\"type\":\"urn:kboot:error:order_exists\"") >= 0);
+        assert(find(pbody[..], "\"status\":409") >= 0);
+        assert(find(pbody[..], "\"instance\":\"/v1/orders\"") >= 0);
+        assert(find(pbody[..], "Order \\\"ord_1\\\" already exists") >= 0);
+    }
     print("kboot_http tests passed");
 }
