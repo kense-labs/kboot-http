@@ -5871,14 +5871,25 @@ async fn invoke_named_middleware<Ctx>(ctx: const Ctx&, req: Request&, resp: Resp
     return true;
 }
 
+// Extract W3C Trace Context Level 1 (`traceparent`) from an async Request (starts a new root context if absent/invalid).
+fn req_trace_context(req: const Request&) -> kboot_config::TraceContext {
+    return kboot_config::w3c_child_context(req.header("traceparent"));
+}
+
 // Primary Compile-Time Async-First Route Dispatcher across `namespace kboot_routes`.
 // Specificity: static -> parameterized -> wildcard.
 // Compiles @Throttle, @RequireRole, @RequireAuth (via @AuthGuard), @CacheControl,
 // @Deprecated, and @UseMiddleware (via @Middleware) ONLY onto decorated routes.
+// Automatically propagates W3C `traceparent` + `X-Trace-Id` across every request.
 async fn dispatch_routes_guarded<Ctx>(ctx: const Ctx&, rl: ThrottleLimiter, metrics: MetricsHandle,
                                       req: Request&, resp: Response&) -> bool {
     let t0_ns = time_ns();
     metrics_handle_inc_req(metrics);
+    let tc = kboot_config::w3c_child_context(req.header("traceparent"));
+    var tp_hdr: u8[>..] = [];
+    kboot_config::w3c_format_traceparent(tc, tp_hdr);
+    let _ = resp.header("traceparent", tp_hdr[..]);
+    let _ = resp.header("X-Trace-Id", tc.trace_id[..]);
 
     for pass in 3 {
         let p_i32 = pass as! i32;

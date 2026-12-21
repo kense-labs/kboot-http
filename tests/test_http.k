@@ -880,5 +880,21 @@ fn main() {
     }
 
     assert(run_async_first_http_tests().join());
+    // W3C traceparent automatic propagation in Async-First dispatch_routes_guarded
+    {
+        using var rl_tp = kboot_http::throttle_limiter_new();
+        using var m_tp = kboot_http::metrics_handle_new();
+        using var rq_tp = kboot_http::make_request("GET", "/v1/async-orders/ord_tp");
+        kboot_http::req_set_header(rq_tp, "Authorization", "Bearer secret-tok");
+        kboot_http::req_set_header(rq_tp, "traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+        using var rs_tp = kboot_http::Response { .. };
+        let tctx = AsyncDemoCtx { api_token: "secret-tok" };
+        let matched = kboot_http::dispatch_routes_guarded(tctx, rl_tp, m_tp, rq_tp, rs_tp).join();
+        assert(matched && rs_tp.status == 200);
+        var wire_tp: u8[>..] = [];
+        kboot_http::http_serialize_async_response(rs_tp, wire_tp);
+        assert(find(wire_tp[..], "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-") >= 0);
+        assert(find(wire_tp[..], "X-Trace-Id: 4bf92f3577b34da6a3ce929d0e0e4736") >= 0);
+    }
     print("kboot_http tests passed");
 }
