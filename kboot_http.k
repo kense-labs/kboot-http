@@ -215,16 +215,22 @@ struct PureReactor {
     evicted_fds: i64[512] = [-1; 512],
 }
 
-var g_reactors: PureReactor[64] = [PureReactor { .. }; 64];
+var g_reactors: PureReactor[>..<] = [];
+
+fn ensure_reactors_locked() {
+    if g_reactors.len == 0 {
+        for _ in 64 { g_reactors.push(PureReactor { .. }); }
+    }
+}
 
 fn reactor_active_conns(rh: u64) -> i32 {
-    if rh == 0 || rh > 64 { return 0; }
+    if rh == 0 || rh > 64 || ((rh - 1) as i64) >= g_reactors.len { return 0; }
     let idx = (rh - 1) as i64;
     return if g_reactors[idx].active { g_reactors[idx].peer_cnt } else { 0 };
 }
 
 fn reactor_set_keepalive_timeout(rh: u64, timeout_ms: i64) {
-    if rh == 0 || rh > 64 { return; }
+    if rh == 0 || rh > 64 || ((rh - 1) as i64) >= g_reactors.len { return; }
     let idx = (rh - 1) as i64;
     if g_reactors[idx].active && timeout_ms > 0 {
         g_reactors[idx].keepalive_timeout_ms = timeout_ms;
@@ -232,7 +238,7 @@ fn reactor_set_keepalive_timeout(rh: u64, timeout_ms: i64) {
 }
 
 fn reactor_set_read_timeout(rh: u64, timeout_ms: i64) {
-    if rh == 0 || rh > 64 { return; }
+    if rh == 0 || rh > 64 || ((rh - 1) as i64) >= g_reactors.len { return; }
     let idx = (rh - 1) as i64;
     if g_reactors[idx].active && timeout_ms > 0 {
         g_reactors[idx].read_timeout_ms = timeout_ms;
@@ -240,7 +246,7 @@ fn reactor_set_read_timeout(rh: u64, timeout_ms: i64) {
 }
 
 fn reactor_mark_peer_partial(rh: u64, fd: i64, active: i64) {
-    if rh == 0 || rh > 64 || fd <= 0 { return; }
+    if rh == 0 || rh > 64 || ((rh - 1) as i64) >= g_reactors.len || fd <= 0 { return; }
     let idx = (rh - 1) as i64;
     if !g_reactors[idx].active { return; }
     let pcnt = g_reactors[idx].peer_cnt;
@@ -261,6 +267,7 @@ fn reactor_attach_core(fd: i64, shared_listen: bool, pool: u64, worker_id: i32, 
     if fd <= 0 { return 0; }
     let lport = net::local_port(fd);
     http_lock_acquire();
+    ensure_reactors_locked();
     var slot: i64 = -1;
     for i in 64 {
         if !g_reactors[i].active {
@@ -303,7 +310,7 @@ fn reactor_open_raw(host: const u8[:], port: i32, reuse_port: i32) -> u64 {
 }
 
 fn reactor_local_port(r: u64) -> i32 {
-    if r == 0 || r > 64 { return 0; }
+    if r == 0 || r > 64 || ((r - 1) as i64) >= g_reactors.len { return 0; }
     return g_reactors[(r - 1) as i64].local_port;
 }
 
@@ -405,7 +412,7 @@ fn reactor_evict_idle_idx(idx: i64, now_ms: i64) {
 }
 
 fn reactor_take_evicted(rh: u64, out_fds: i64[128]&) -> i32 {
-    if rh == 0 || rh > 64 { return 0; }
+    if rh == 0 || rh > 64 || ((rh - 1) as i64) >= g_reactors.len { return 0; }
     let idx = (rh - 1) as i64;
     if !g_reactors[idx].active { return 0; }
     let total = g_reactors[idx].evicted_cnt;
@@ -426,7 +433,7 @@ fn reactor_take_evicted(rh: u64, out_fds: i64[128]&) -> i32 {
 }
 
 fn reactor_detach_peer(rh: u64, fd: i64) {
-    if fd <= 0 || rh == 0 || rh > 64 { return; }
+    if fd <= 0 || rh == 0 || rh > 64 || ((rh - 1) as i64) >= g_reactors.len { return; }
     let idx = (rh - 1) as i64;
     if !g_reactors[idx].active { return; }
     let pcnt = g_reactors[idx].peer_cnt;
@@ -454,7 +461,7 @@ fn reactor_detach_peer(rh: u64, fd: i64) {
 }
 
 fn reactor_stop_accept(rh: u64) {
-    if rh == 0 || rh > 64 { return; }
+    if rh == 0 || rh > 64 || ((rh - 1) as i64) >= g_reactors.len { return; }
     let idx = (rh - 1) as i64;
     if !g_reactors[idx].active { return; }
     if g_reactors[idx].owns_listen && g_reactors[idx].listen_fd > 0 {
@@ -465,7 +472,7 @@ fn reactor_stop_accept(rh: u64) {
 
 // Check if the next request served on `fd` will reach `max_reqs` (so response emits Connection: close).
 fn reactor_peer_will_close(rh: u64, fd: i64, max_reqs: i32) -> bool {
-    if max_reqs <= 0 || rh == 0 || rh > 64 || fd <= 0 { return false; }
+    if max_reqs <= 0 || rh == 0 || rh > 64 || ((rh - 1) as i64) >= g_reactors.len || fd <= 0 { return false; }
     let idx = (rh - 1) as i64;
     if !g_reactors[idx].active { return false; }
     let pcnt = g_reactors[idx].peer_cnt;
@@ -482,7 +489,7 @@ fn reactor_peer_will_close(rh: u64, fd: i64, max_reqs: i32) -> bool {
 // Increment served request counter for `fd`; returns true if under `max_reqs` (or unlimited).
 fn reactor_inc_peer_reqs(rh: u64, fd: i64, max_reqs: i32) -> bool {
     if max_reqs <= 0 { return true; }
-    if rh == 0 || rh > 64 || fd <= 0 { return true; }
+    if rh == 0 || rh > 64 || ((rh - 1) as i64) >= g_reactors.len || fd <= 0 { return true; }
     let idx = (rh - 1) as i64;
     if !g_reactors[idx].active { return true; }
     let pcnt = g_reactors[idx].peer_cnt;
@@ -499,7 +506,7 @@ fn reactor_inc_peer_reqs(rh: u64, fd: i64, max_reqs: i32) -> bool {
 }
 
 fn reactor_wait_raw(rh: u64, timeout_ms: i32, out_fds: i64[128]&, max_out: i32) -> i32 {
-    if rh == 0 || rh > 64 || max_out <= 0 { return 0; }
+    if rh == 0 || rh > 64 || ((rh - 1) as i64) >= g_reactors.len || max_out <= 0 { return 0; }
     let idx = (rh - 1) as i64;
     if !g_reactors[idx].active { return 0; }
     let lim = if max_out < 128 { max_out } else { 128 };
@@ -608,7 +615,7 @@ fn reactor_close_peer(rh: u64, fd: i64) {
 }
 
 fn reactor_close(rh: u64) {
-    if rh == 0 || rh > 64 { return; }
+    if rh == 0 || rh > 64 || ((rh - 1) as i64) >= g_reactors.len { return; }
     let idx = (rh - 1) as i64;
     var snap_peers: i64[512] = [-1; 512];
     var snap_cnt: i32 = 0;
@@ -999,7 +1006,13 @@ struct PureRouteTable {
     metas: RtMeta[256] = [RtMeta { .. }; 256],
 }
 
-var g_route_tables: PureRouteTable[16] = [PureRouteTable { .. }; 16];
+var g_route_tables: PureRouteTable[>..<] = [];
+
+fn ensure_route_tables_locked() {
+    if g_route_tables.len == 0 {
+        for _ in 16 { g_route_tables.push(PureRouteTable { .. }); }
+    }
+}
 
 fn rt_method_idx(m: const u8[:]) -> i32 {
     if m == "GET" { return 0; }
@@ -1015,6 +1028,7 @@ fn rt_method_idx(m: const u8[:]) -> i32 {
 
 fn rt_create() -> u64 {
     http_lock_acquire();
+    ensure_route_tables_locked();
     var slot: i64 = -1;
     for i in 16 {
         if !g_route_tables[i].active {
@@ -1029,14 +1043,14 @@ fn rt_create() -> u64 {
 }
 
 fn rt_free(rt: u64) {
-    if rt == 0 || rt > 16 { return; }
+    if rt == 0 || rt > 16 || ((rt - 1) as i64) >= g_route_tables.len { return; }
     http_lock_acquire();
     g_route_tables[(rt - 1) as i64] = PureRouteTable { .. };
     http_lock_release();
 }
 
 fn rt_add_raw(rt: u64, method: const u8[:], pattern: const u8[:], route_id: i32) -> i32 {
-    if rt == 0 || rt > 16 || pattern.len <= 0 || pattern[0] != '/' { return 0; }
+    if rt == 0 || rt > 16 || ((rt - 1) as i64) >= g_route_tables.len || pattern.len <= 0 || pattern[0] != '/' { return 0; }
     let idx = (rt - 1) as i64;
     if !g_route_tables[idx].active { return 0; }
     let midx = rt_method_idx(method);
@@ -1173,7 +1187,7 @@ recursive fn rt_match_dfs(idx: i64, cur: i32, midx: i32, path: const u8[:], sp: 
 
 fn rt_match_raw(rt: u64, method: const u8[:], path: const u8[:],
                 v0: i64[8]&, v1: i64[8]&, meta_out: i32[2]&) -> i32 {
-    if rt == 0 || rt > 16 || path.len <= 0 || path[0] != '/' { return -1; }
+    if rt == 0 || rt > 16 || ((rt - 1) as i64) >= g_route_tables.len || path.len <= 0 || path[0] != '/' { return -1; }
     let idx = (rt - 1) as i64;
     if !g_route_tables[idx].active { return -1; }
     let midx = rt_method_idx(method);
@@ -1181,7 +1195,7 @@ fn rt_match_raw(rt: u64, method: const u8[:], path: const u8[:],
 }
 
 fn rt_param_idx_raw(rt: u64, meta_idx: i32, name: const u8[:]) -> i32 {
-    if rt == 0 || rt > 16 || meta_idx < 0 || name.len == 0 { return -1; }
+    if rt == 0 || rt > 16 || ((rt - 1) as i64) >= g_route_tables.len || meta_idx < 0 || name.len == 0 { return -1; }
     let idx = (rt - 1) as i64;
     if !g_route_tables[idx].active || meta_idx >= g_route_tables[idx].meta_cnt { return -1; }
     let pcnt = g_route_tables[idx].metas[meta_idx].pcnt;
