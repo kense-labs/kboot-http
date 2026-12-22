@@ -225,6 +225,22 @@ fn main() {
     assert(kboot_http::match_route("GET", "/v1/items/{id}", rq_slash));
     assert(kboot_http::req_param(rq_slash, "id") == "a/b");
 
+    // A multi-GiB object should require only a metadata lookup on HEAD.
+    let head_client = net::connect_tcp("127.0.0.1", port, 1000);
+    let head_peer = net::accept(listener, 1000);
+    assert(net::write_all(head_client, "HEAD /v1/items/42 HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    kboot_http::serve_one(head_peer, cfg) { rq, rs =>
+        assert(rq.method[..] == "HEAD");
+        rs.head_content_length = 8589934593;
+        rs.handled = true;
+    }
+    net::close(head_peer);
+    var head_wire: u8[>..] = [];
+    while net::read(head_client, head_wire, 4096) > 0 {}
+    net::close(head_client);
+    assert(find(head_wire[..], "Content-Length: 8589934593\r\n") >= 0);
+    assert(find(head_wire[..], "\r\n\r\n") == head_wire.len - 4);
+
     // Test POST with JSON body
     let c2 = net::connect_tcp("127.0.0.1", port, 1000);
     let p2 = net::accept(listener, 1000);
@@ -368,7 +384,17 @@ fn main() {
     var hw: u8[>..] = [];
     kboot_http::append_response_wire_opts(v_resp, true, true, hw);
     assert(find(hw[..], "Content-Length: 8\r\n") >= 0 && find(hw[..], "{\"ok\":1}") < 0);
-    var r204 = kboot_http::ResponseSync { .. };
+    v_resp.head_content_length = 8589934593;
+    hw.clear();
+    kboot_http::append_response_wire_opts(v_resp, true, true, hw);
+    assert(find(hw[..], "Content-Length: 8589934593\r\n") >= 0);
+    assert(find(hw[..], "\r\n\r\n") == hw.len - 4);
+    hw.clear();
+    kboot_http::append_response_wire_opts(v_resp, true, false, hw);
+    assert(find(hw[..], "Content-Length: 8\r\n") >= 0 && find(hw[..], "{\"ok\":1}") >= 0);
+    kboot_http::resp_reset(v_resp);
+    assert(v_resp.head_content_length == -1);
+    var r204 = kboot_http::ResponseSync { head_content_length: 99, .. };
     kboot_http::resp_empty(r204, 204);
     var w204: u8[>..] = [];
     kboot_http::append_response_wire_opts(r204, true, false, w204);

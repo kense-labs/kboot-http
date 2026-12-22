@@ -1236,6 +1236,8 @@ root struct RequestSync {
 }
 
 root struct ResponseSync {
+    // Size of the selected representation when HEAD was served from metadata.
+    head_content_length: i64 = -1,
     status: i32 = 200,
     content_type: u8[..127] = "application/json; charset=utf-8",
     streamed: bool = false,
@@ -1265,7 +1267,13 @@ fn req_reset(req: RequestSync&) {
     if req.body.len > 0 { req.body.clear(); }
 }
 
+fn response_content_length(resp: const ResponseSync&, is_head: bool) -> i64 {
+    if is_head && resp.head_content_length >= 0 { return resp.head_content_length; }
+    return resp.body.len;
+}
+
 fn resp_reset(resp: ResponseSync&) {
+    resp.head_content_length = -1;
     resp.status = 200;
     if resp.content_type.len != 31 || resp.content_type[0] != 'a' || resp.content_type[..] != "application/json; charset=utf-8" {
         resp.content_type = "application/json; charset=utf-8";
@@ -2617,7 +2625,7 @@ fn write_response_opts(sock: i64, resp: const ResponseSync&, keep_alive: bool, s
         format(wire, "Content-Type: ", resp.content_type[..], "\r\n");
     }
     if !no_body_status {
-        format(wire, "Content-Length: ", resp.body.len, "\r\n");
+        format(wire, "Content-Length: ", response_content_length(resp, suppress_body), "\r\n");
     }
     if keep_alive {
         wire.append("Connection: keep-alive\r\n");
@@ -3297,7 +3305,7 @@ fn append_response_wire_opts(resp: const ResponseSync&, keep_alive: bool, suppre
     }
     if !no_body_status {
         wire.append("Content-Length: ");
-        append_dec_i64(wire, resp.body.len);
+        append_dec_i64(wire, response_content_length(resp, suppress_body));
         wire.append("\r\n");
     }
     wire.append(if keep_alive { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" });
@@ -3336,7 +3344,7 @@ fn write_response_fast_opts(fd: i64, resp: const ResponseSync&, keep_alive: bool
     }
     if !no_body_status {
         wire.append("Content-Length: ");
-        append_dec_i64(wire, resp.body.len);
+        append_dec_i64(wire, response_content_length(resp, suppress_body));
         wire.append("\r\n");
     }
     wire.append(if keep_alive { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" });
@@ -4678,14 +4686,8 @@ fn tls_serve_http_once<Handler>(peer: i64, store: const TlsCertStore&, timeout_m
     Handler(req, resp);
 
     var wire: u8[>..] = [];
-    format(wire, "HTTP/1.1 ", resp.status, " ", status_reason(resp.status), "\r\n");
-    if resp.content_type.len > 0 { format(wire, "Content-Type: ", resp.content_type[..], "\r\n"); }
-    format(wire, "Content-Length: ", resp.body.len, "\r\nConnection: close\r\n");
-    for i in resp.headers.len {
-        format(wire, resp.headers[i].name[..], ": ", resp.headers[i].value[..], "\r\n");
-    }
-    wire.append("\r\n");
-    if resp.body.len > 0 { wire.append(resp.body[..]); }
+    if resp.streamed { return true; }
+    append_response_wire_opts(resp, false, req.method[..] == "HEAD", wire);
     return tls::send(peer, ch, wire[..]);
 }
 
@@ -5695,49 +5697,69 @@ fn resp_set_project_headers(resp: Response&, scope: const kboot_ddd::ProjectScop
 }
 
 // ---------------------------------------------------------------------------
-// Lock-Free, `using`-Disposable Async ThrottleLimiter & MetricsHandle
-// Safe to share by value across concurrent `task_scope()` spawned connections!
-// ---------------------------------------------------------------------------
+// One bounded table per server. Lookup and counter updates must be atomic
+// together, including rollover and collision handling.
+const THROTTLE_CAPACITY: i64 = 4096;
+const THROTTLE_SLOT_BYTES: i64 = 32;
 
-// 64 hash buckets x 24 bytes (key_hash, win_start_ms, count) = 1536 bytes
 struct ThrottleLimiter {
     ptr: u64 = 0,
+    mu: u64 = 0,
 }
 
 fn throttle_limiter_new() -> ThrottleLimiter {
-    let p = ffi::alloc(1536);
-    if p != 0 {
-        for i in 192 { ffi::atomic_store_i64(p + ((i * 8) as u64), 0); }
+    let mu = ffi::mutex_new();
+    if mu == 0 { return ThrottleLimiter { .. }; }
+    let p = ffi::alloc(THROTTLE_CAPACITY * THROTTLE_SLOT_BYTES);
+    if p == 0 {
+        ffi::mutex_free(mu);
+        return ThrottleLimiter { .. };
     }
-    return ThrottleLimiter { ptr: p };
+    for i in THROTTLE_CAPACITY {
+        ffi::atomic_store_i64(p + ((i * THROTTLE_SLOT_BYTES) as u64) + 16, 0);
+    }
+    return ThrottleLimiter { ptr: p, mu: mu };
 }
 
 fn dispose(rl: ThrottleLimiter&) {
-    if rl.ptr != 0 {
-        ffi::free(rl.ptr);
-        rl.ptr = 0;
-    }
+    if rl.ptr != 0 { ffi::free(rl.ptr); rl.ptr = 0; }
+    if rl.mu != 0 { ffi::mutex_free(rl.mu); rl.mu = 0; }
 }
 
 fn throttle_allow(rl: ThrottleLimiter, key: const u8[:], max_req: i64, window_ms: i64, now_ms: i64) -> i64, bool {
-    if rl.ptr == 0 || max_req <= 0 || window_ms <= 0 { return max_req, true; }
-    let h = (hash(key) as i64) | 1;
-    let slot = (((h as u64) % 64) * 24);
-    let base = rl.ptr + slot;
-    let cur_h = ffi::atomic_load_i64(base);
-    let win_s = ffi::atomic_load_i64(base + 8);
-    if cur_h != h || now_ms - win_s >= window_ms {
-        ffi::atomic_store_i64(base, h);
-        ffi::atomic_store_i64(base + 8, now_ms);
-        ffi::atomic_store_i64(base + 16, 1);
-        return max_req - 1, true;
+    if rl.ptr == 0 || rl.mu == 0 || max_req <= 0 || window_ms <= 0 || now_ms < 0 { return 0, false; }
+    let fingerprint = hash(key);
+    let first = (fingerprint % (THROTTLE_CAPACITY as u64)) as i64;
+    // The atomic storage is signed. Preserve all 64 fingerprint bits.
+    let h = fingerprint as! i64;
+    ffi::mutex_lock(rl.mu);
+    defer ffi::mutex_unlock(rl.mu);
+    var free_slot: u64 = 0;
+    for i in THROTTLE_CAPACITY {
+        let offset = ((first + i) % THROTTLE_CAPACITY) * THROTTLE_SLOT_BYTES;
+        let base = rl.ptr + (offset as u64);
+        let count = ffi::atomic_load_i64(base + 16);
+        if count == 0 {
+            if free_slot == 0 { free_slot = base; }
+            break;
+        }
+        let start = ffi::atomic_load_i64(base + 8);
+        let expired = now_ms >= start && now_ms - start >= ffi::atomic_load_i64(base + 24);
+        if ffi::atomic_load_i64(base) == h {
+            if expired { free_slot = base; break; }
+            if count >= max_req { return 0, false; }
+            ffi::atomic_store_i64(base + 16, count + 1);
+            return max_req - count - 1, true;
+        }
+        // An expired collision may precede a matching live key in the probe chain.
+        if expired && free_slot == 0 { free_slot = base; }
     }
-    let prev = ffi::atomic_add_i64(base + 16, 1);
-    let count = prev + 1;
-    if count > max_req {
-        return 0, false;
-    }
-    return max_req - count, true;
+    if free_slot == 0 { return 0, false; }
+    ffi::atomic_store_i64(free_slot, h);
+    ffi::atomic_store_i64(free_slot + 8, now_ms);
+    ffi::atomic_store_i64(free_slot + 16, 1);
+    ffi::atomic_store_i64(free_slot + 24, window_ms);
+    return max_req - 1, true;
 }
 
 // 4 atomic i64s (32 bytes): 0=requests_total, 8=rate_limited_total, 16=duration_us_sum, 24=duration_us_count
@@ -5836,7 +5858,6 @@ fn async_match_route_pass(method: const u8[:], pattern: const u8[:], pass: i32, 
 
 fn async_check_throttle(rl: ThrottleLimiter, metrics: MetricsHandle, req: const Request&,
                         resp: Response&, route_name: const u8[:], max_req: i64, window_ms: i64) -> bool {
-    if rl.ptr == 0 { return true; }
     var k: u8[>..] = [];
     let client = if req.remote_ip_len > 0 { req.remote_ip[..req.remote_ip_len] } else { "local" };
     format(k, route_name, "|", client);
@@ -6136,7 +6157,7 @@ async fn dispatch_routes_guarded<Ctx>(ctx: const Ctx&, rl: ThrottleLimiter, metr
 }
 
 async fn dispatch_routes<Ctx>(ctx: const Ctx&, req: Request&, resp: Response&) -> bool {
-    return await dispatch_routes_guarded(ctx, ThrottleLimiter { ptr: 0 }, MetricsHandle { ptr: 0 }, req, resp);
+    return await dispatch_routes_guarded(ctx, ThrottleLimiter { .. }, MetricsHandle { ptr: 0 }, req, resp);
 }
 
 async fn dispatch_async_routes<Ctx>(ctx: const Ctx&, req: Request&, resp: Response&) -> bool {
